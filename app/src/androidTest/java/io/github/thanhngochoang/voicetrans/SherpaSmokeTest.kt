@@ -2,10 +2,11 @@ package io.github.thanhngochoang.voicetrans
 
 import android.content.res.AssetManager
 import androidx.test.platform.app.InstrumentationRegistry
-import com.k2fsa.sherpa.onnx.OnlineModelConfig
-import com.k2fsa.sherpa.onnx.OnlineRecognizer
-import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import io.github.thanhngochoang.voicetrans.feature.asr.SenseVoiceAsrEngine
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.assertTrue
@@ -16,22 +17,20 @@ class SherpaSmokeTest {
     private val testAssets: AssetManager
         get() = InstrumentationRegistry.getInstrumentation().context.assets
 
-    private fun newRecognizer(): OnlineRecognizer {
-        val dir = java.io.File(TestModels.dir(), "asr").path
-        val config = OnlineRecognizerConfig(
-            modelConfig = OnlineModelConfig(
-                transducer = OnlineTransducerModelConfig(
-                    encoder = "$dir/encoder-epoch-99-avg-1.int8.onnx",
-                    decoder = "$dir/decoder-epoch-99-avg-1.onnx",
-                    joiner = "$dir/joiner-epoch-99-avg-1.int8.onnx",
+    private fun newRecognizer(): OfflineRecognizer {
+        val dir = TestModels.dir()
+        val config = OfflineRecognizerConfig(
+            modelConfig = OfflineModelConfig(
+                senseVoice = OfflineSenseVoiceModelConfig(
+                    model = java.io.File(dir, SenseVoiceAsrEngine.MODEL).path,
+                    language = "",
+                    useInverseTextNormalization = true,
                 ),
-                tokens = "$dir/tokens.txt",
+                tokens = java.io.File(dir, SenseVoiceAsrEngine.TOKENS).path,
                 numThreads = 2,
-                modelType = "zipformer",
             ),
-            enableEndpoint = false,
         )
-        return OnlineRecognizer(config = config)
+        return OfflineRecognizer(config = config)
     }
 
     /** Reads a 16 kHz mono PCM16 WAV (44-byte header assumed to be standard; data chunk searched) as floats. */
@@ -54,12 +53,10 @@ class SherpaSmokeTest {
     private fun decode(wav: String): String {
         val recognizer = newRecognizer()
         try {
-            val stream = recognizer.createStream("")
+            val stream = recognizer.createStream()
             try {
                 stream.acceptWaveform(readWav(wav), 16000)
-                stream.acceptWaveform(FloatArray(16000), 16000) // 1 s of silence flushes the tail
-                stream.inputFinished()
-                while (recognizer.isReady(stream)) recognizer.decode(stream)
+                recognizer.decode(stream)
                 return recognizer.getResult(stream).text
             } finally {
                 stream.release()

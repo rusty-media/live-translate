@@ -191,7 +191,7 @@ enum Event {
     Stop,
 }
 
-/// Lazy per-language offline translator (English → NLLB, Chinese → OPUS-MT). Blocking calls: run
+/// Lazy per-language offline translator (English → envit5, Chinese → HachimiMT). Blocking calls: run
 /// `translate` off the main thread. See the module docs for the listener and panic guarantees.
 #[derive(uniffi::Object)]
 pub struct FfiTranslator {
@@ -201,8 +201,8 @@ pub struct FfiTranslator {
 
 #[uniffi::export]
 impl FfiTranslator {
-    /// Creates the translator for the models under `models_dir` (which holds `nmt/nllb-600m` and
-    /// `nmt/opus-zh-vi`). Loads nothing; an engine is released `idle_unload_ms` after its last use.
+    /// Creates the translator for the models under `models_dir` (which holds `nmt/envit5` and
+    /// `nmt/hachimi-zh-vi`). Loads nothing; an engine is released `idle_unload_ms` after its last use.
     /// Fails with `Runtime` unless [`init_runtime`] succeeded first.
     #[uniffi::constructor]
     pub fn new(
@@ -313,4 +313,104 @@ fn dispatch(rx: Receiver<Event>, listener: Box<dyn EngineStateListener>) {
         guarded_unit(|| listener.on_state(lang.into(), state.into()));
     }
     guarded_unit(move || drop(listener));
+}
+
+/// What the segmenter asks the recognizer to decode (see `voicetrans_core::segmenter`). Audio crosses the FFI
+/// as `pcm`: f32 samples, little-endian, 4 bytes each (a `ByteArray` in Kotlin; a `Vec<f32>` would become a
+/// boxed `List<Float>`).
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum FfiSegmentEvent {
+    /// Re-decode these samples (the newest part of the sentence being spoken) for a grey partial.
+    Partial { pcm: Vec<u8> },
+    /// Decode these samples once: a finished sentence, from `start_ms` to `end_ms` of the stream.
+    Final { pcm: Vec<u8>, start_ms: u64, end_ms: u64 },
+}
+
+fn f32_to_le(samples: &[f32]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+fn le_to_f32(pcm: &[u8]) -> Vec<f32> {
+    pcm.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+/// The shared VAD segmenter, so Android cuts sentences exactly like the desktop. Feed every frame with the VAD's
+/// verdict; decode what the returned event carries. One per transcription; not meant for concurrent use (a
+/// mutex guards it anyway).
+#[derive(uniffi::Object)]
+pub struct FfiSegmenter {
+    inner: std::sync::Mutex<voicetrans_core::segmenter::Segmenter>,
+}
+
+fn to_ffi_event(event: voicetrans_core::segmenter::SegmentEvent) -> FfiSegmentEvent {
+    use voicetrans_core::segmenter::{SegmentEvent, SAMPLE_RATE};
+    match event {
+        SegmentEvent::Partial(samples) => FfiSegmentEvent::Partial { pcm: f32_to_le(&samples) },
+        SegmentEvent::Final { samples, start, end } => FfiSegmentEvent::Final {
+            pcm: f32_to_le(&samples),
+            start_ms: start * 1000 / SAMPLE_RATE as u64,
+            end_ms: end * 1000 / SAMPLE_RATE as u64,
+        },
+    }
+}
+
+#[uniffi::export]
+impl FfiSegmenter {
+    /// The default rules (0.3 s pre-roll, 0.5 s pause ends a sentence, 10 s cap, partial every 1 s).
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(FfiSegmenter {
+            inner: std::sync::Mutex::new(voicetrans_core::segmenter::Segmenter::new(Default::default())),
+        })
+    }
+
+    /// `pcm`: one frame of 16 kHz mono f32 little-endian samples; `is_speech`: the VAD's verdict for it.
+    pub fn push(&self, pcm: Vec<u8>, is_speech: bool) -> Option<FfiSegmentEvent> {
+        let mut seg = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        catch_unwind(AssertUnwindSafe(|| seg.push(&le_to_f32(&pcm), is_speech))).ok().flatten().map(to_ffi_event)
+    }
+
+    /// The input ended: the open sentence, if any.
+    pub fn flush(&self) -> Option<FfiSegmentEvent> {
+        let mut seg = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        catch_unwind(AssertUnwindSafe(|| seg.flush())).ok().flatten().map(to_ffi_event)
+    }
+
+    pub fn reset(&self) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).reset();
+    }
+
+    pub fn in_speech(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).in_speech()
+    }
+}
+
+#[cfg(test)]
+mod segmenter_tests {
+    use super::*;
+
+    #[test]
+    fn pcm_round_trips_and_a_sentence_comes_back_as_final() {
+        let samples = [0.5f32, -0.25, 1.0, 0.0];
+        assert_eq!(le_to_f32(&f32_to_le(&samples)), samples);
+        let seg = FfiSegmenter::new();
+        let speech = f32_to_le(&[0.3f32; 1600]);
+        let silence = f32_to_le(&[0.0f32; 1600]);
+        let mut events = Vec::new();
+        for _ in 0..15 {
+            events.extend(seg.push(speech.clone(), true));
+        }
+        for _ in 0..6 {
+            events.extend(seg.push(silence.clone(), false));
+        }
+        let finals: Vec<_> = events.iter().filter(|e| matches!(e, FfiSegmentEvent::Final { .. })).collect();
+        assert_eq!(finals.len(), 1, "{:?}", events.len());
+        if let FfiSegmentEvent::Final { pcm, start_ms, end_ms } = finals[0] {
+            assert_eq!(*start_ms, 0);
+            assert_eq!(*end_ms, *start_ms + (pcm.len() / 4) as u64 * 1000 / 16_000);
+            assert!(pcm.len() / 4 >= 15 * 1600);
+        }
+        assert!(events.iter().any(|e| matches!(e, FfiSegmentEvent::Partial { .. })));
+        assert!(!seg.in_speech());
+    }
 }

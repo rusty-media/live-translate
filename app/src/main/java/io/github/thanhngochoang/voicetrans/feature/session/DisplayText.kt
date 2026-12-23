@@ -5,8 +5,8 @@ import io.github.thanhngochoang.voicetrans.feature.translate.api.SourceLang
 private val PRONOUN_I = Regex("\\bi\\b")
 
 /**
- * Display-only text for the source line. The Zipformer model outputs ALL CAPS English, so an all-caps English line is
- * turned into sentence case (first letter of each sentence capitalised, standalone "I" kept upper case). Text that
+ * Display-only text for the source line. SenseVoice already outputs cased, punctuated English; this only guards
+ * against an all-caps line (the former Zipformer model's output, or shouting), which is turned into sentence case (first letter of each sentence capitalised, standalone "I" kept upper case). Text that
  * already has lowercase letters, and Chinese, is returned unchanged. The raw text stays in `Utterance.source`.
  */
 fun displayCase(text: String, lang: SourceLang): String {

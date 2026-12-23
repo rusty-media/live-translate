@@ -1,6 +1,5 @@
 package io.github.thanhngochoang.voicetrans.feature.asr
 
-import android.content.res.AssetManager
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
@@ -8,194 +7,146 @@ import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import io.github.thanhngochoang.voicetrans.core.ffi.FfiSegmentEvent
+import io.github.thanhngochoang.voicetrans.core.ffi.FfiSegmenter
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 
 /**
- * Silero VAD gates a SenseVoice offline recognizer:
- * Audio frames are accepted by Silero VAD. While a speech segment is open, samples collected so far
- * are re-decoded periodically to emit Partials. When a VAD segment completes (or reaches max speech duration),
- * it is decoded once to emit a Final with stream-position timestamps that include the pre-roll.
- * Native objects are created once here and used only on [dispatcher] (they are not thread-safe).
+ * Silero VAD → the shared Rust segmenter (`voicetrans_core::segmenter`, the same code the desktop app runs) →
+ * SenseVoice (sherpa-onnx offline recognizer, int8, cased and punctuated text).
+ *
+ * SenseVoice has no streaming mode: while a sentence is being spoken the segmenter asks for a re-decode of its
+ * newest audio every second (a [AsrEvent.Partial]); after a 0.5 s pause (or 10 s of speech) it hands over the
+ * whole sentence once (the [AsrEvent.Final], the only text that gets translated).
+ *
+ * The models are read from [modelDir] (downloaded files, see ModelStore). Native objects are created on first use,
+ * so building this class never needs the files, and they are used only on [dispatcher] (they are not thread-safe).
  */
 class SenseVoiceAsrEngine(
-    assets: AssetManager,
+    private val modelDir: File,
     private val config: AsrConfig = AsrConfig(),
 ) : AsrEngine {
 
     private val dispatcher = Executors.newSingleThreadExecutor { r -> Thread(r, "asr-engine") }.asCoroutineDispatcher()
 
     /** True once the native recognizer and VAD have been released. */
-    @Volatile
-    var isReleased = false
+    @Volatile var isReleased = false
         private set
 
-    private val recognizer: OfflineRecognizer
-    private val vad: Vad
-
-    init {
-        val dir = "models/asr-sv"
-        recognizer = OfflineRecognizer(
-            assets,
-            OfflineRecognizerConfig(
+    private val recognizerLazy = lazy {
+        OfflineRecognizer(
+            config = OfflineRecognizerConfig(
                 modelConfig = OfflineModelConfig(
                     senseVoice = OfflineSenseVoiceModelConfig(
-                        model = "$dir/model.int8.onnx",
-                        language = "auto",
+                        model = File(modelDir, MODEL).path,
+                        language = "",
                         useInverseTextNormalization = true,
                     ),
-                    tokens = "$dir/tokens.txt",
+                    tokens = File(modelDir, TOKENS).path,
                     numThreads = config.numThreads,
                 ),
             ),
         )
-        vad = Vad(
-            assets,
-            VadModelConfig(
+    }
+    private val vadLazy = lazy {
+        Vad(
+            config = VadModelConfig(
                 sileroVadModelConfig = SileroVadModelConfig(
-                    model = "models/vad/silero_vad.onnx",
-                    minSilenceDuration = config.vadMinSilenceS,
-                    maxSpeechDuration = config.vadMaxSpeechS,
+                    model = File(modelDir, "vad/silero_vad.onnx").path,
+                    threshold = config.vadThreshold,
+                    // Only the speech flag is used; the segmenter decides when a pause ends a sentence.
+                    minSilenceDuration = 0.1f,
+                    minSpeechDuration = 0.1f,
+                    maxSpeechDuration = 30f,
                 ),
                 sampleRate = SAMPLE_RATE,
                 numThreads = 1,
             ),
         )
     }
+    private val recognizer: OfflineRecognizer by recognizerLazy
+    private val vad: Vad by vadLazy
 
     override fun transcribe(frames: Flow<FloatArray>): Flow<AsrEvent> = flow {
+        val segmenter = FfiSegmenter()
         vad.reset()
-        val partialIntervalSamples = config.partialEveryMs * SAMPLE_RATE / 1000
-        val maxSpeechSamples = (config.vadMaxSpeechS * SAMPLE_RATE).toInt()
-        val currentSegmentFrames = mutableListOf<FloatArray>()
-        var currentSegmentSamples = 0
-        var currentSegmentStartSample = 0L
-        var totalSamplesConsumed = 0L
-        var samplesSinceLastPartial = 0
         var lastPartial = ""
-        var inSpeech = false
-
-        fun decodeSamples(samples: FloatArray): String {
-            val stream = recognizer.createStream()
-            try {
-                stream.acceptWaveform(samples, SAMPLE_RATE)
-                recognizer.decode(stream)
-                return recognizer.getResult(stream).text.trim()
-            } finally {
-                stream.release()
-            }
-        }
-
-        suspend fun drainVad() {
-            var popped = false
-            while (!vad.empty()) {
-                val seg = vad.front()
-                val samples = seg.samples.copyOf()
-                val segStart = seg.start
-                vad.pop()
-                popped = true
-                if (samples.isEmpty()) continue
-                val text = decodeSamples(samples)
-                if (text.isNotEmpty()) {
-                    val startMs = maxOf(0L, segStart * 1000 / SAMPLE_RATE - config.preRollMs)
-                    val endMs = (segStart + samples.size) * 1000 / SAMPLE_RATE
-                    emit(AsrEvent.Final(text, startMs, endMs))
+        suspend fun FlowCollector<AsrEvent>.handle(event: FfiSegmentEvent) {
+            when (event) {
+                is FfiSegmentEvent.Partial -> {
+                    val text = decode(event.pcm)
+                    if (text.isNotEmpty() && text != lastPartial) {
+                        lastPartial = text
+                        emit(AsrEvent.Partial(text))
+                    }
                 }
-            }
-            if (popped) {
-                currentSegmentFrames.clear()
-                currentSegmentSamples = 0
-                samplesSinceLastPartial = 0
-                lastPartial = ""
-            }
-        }
-
-        frames.flowOn(Dispatchers.Default).buffer(Channel.UNLIMITED).collect { frame ->
-            val frameStart = totalSamplesConsumed
-            totalSamplesConsumed += frame.size
-
-            vad.acceptWaveform(frame)
-            drainVad()
-
-            val speechNow = vad.isSpeechDetected()
-            if (!inSpeech && speechNow) {
-                inSpeech = true
-                currentSegmentFrames.clear()
-                currentSegmentSamples = 0
-                currentSegmentStartSample = frameStart
-                samplesSinceLastPartial = 0
-                lastPartial = ""
-            }
-
-            if (inSpeech) {
-                currentSegmentFrames.add(frame)
-                currentSegmentSamples += frame.size
-                samplesSinceLastPartial += frame.size
-
-                if (currentSegmentSamples >= maxSpeechSamples) {
-                    val combined = FloatArray(currentSegmentSamples)
-                    var offset = 0
-                    for (f in currentSegmentFrames) {
-                        System.arraycopy(f, 0, combined, offset, f.size)
-                        offset += f.size
-                    }
-                    val text = decodeSamples(combined)
-                    if (text.isNotEmpty()) {
-                        val startMs = maxOf(0L, currentSegmentStartSample * 1000 / SAMPLE_RATE - config.preRollMs)
-                        val endMs = totalSamplesConsumed * 1000 / SAMPLE_RATE
-                        emit(AsrEvent.Final(text, startMs, endMs))
-                    }
-                    currentSegmentFrames.clear()
-                    currentSegmentSamples = 0
-                    currentSegmentStartSample = totalSamplesConsumed
-                    samplesSinceLastPartial = 0
+                is FfiSegmentEvent.Final -> {
                     lastPartial = ""
-                    vad.reset()
-                } else if (samplesSinceLastPartial >= partialIntervalSamples) {
-                    samplesSinceLastPartial = 0
-                    val combined = FloatArray(currentSegmentSamples)
-                    var offset = 0
-                    for (f in currentSegmentFrames) {
-                        System.arraycopy(f, 0, combined, offset, f.size)
-                        offset += f.size
-                    }
-                    val partialText = decodeSamples(combined)
-                    if (partialText.isNotEmpty() && partialText != lastPartial) {
-                        lastPartial = partialText
-                        emit(AsrEvent.Partial(partialText))
+                    val text = decode(event.pcm)
+                    if (text.isNotEmpty()) {
+                        android.util.Log.i("VT-ASR", "Final: $text [${event.startMs}..${event.endMs}ms]")
+                        emit(AsrEvent.Final(text, event.startMs.toLong(), event.endMs.toLong()))
                     }
                 }
             }
-
-            if (!speechNow) {
-                inSpeech = false
-                currentSegmentFrames.clear()
-                currentSegmentSamples = 0
-                samplesSinceLastPartial = 0
-                lastPartial = ""
-            }
         }
-
-        vad.flush()
-        drainVad()
+        try {
+            // Run the source on its own context behind an unlimited buffer so capture never waits for decoding.
+            frames.flowOn(Dispatchers.Default).buffer(Channel.UNLIMITED).collect { frame ->
+                vad.acceptWaveform(frame)
+                while (!vad.empty()) vad.pop() // only the detection flag is used
+                segmenter.push(toPcm(frame), vad.isSpeechDetected())?.let { handle(it) }
+            }
+            segmenter.flush()?.let { handle(it) }
+        } finally {
+            segmenter.close()
+        }
     }.flowOn(dispatcher)
 
+    private fun decode(pcm: ByteArray): String {
+        val samples = FloatArray(pcm.size / 4)
+        ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(samples)
+        val stream = recognizer.createStream()
+        try {
+            stream.acceptWaveform(samples, SAMPLE_RATE)
+            recognizer.decode(stream)
+            return recognizer.getResult(stream).text.trim()
+        } finally {
+            stream.release()
+        }
+    }
+
     override fun close() {
+        // Run on the engine thread so it cannot overlap with a running transcribe().
         dispatcher.executor.execute {
-            recognizer.release()
-            vad.release()
+            if (recognizerLazy.isInitialized()) recognizer.release()
+            if (vadLazy.isInitialized()) vad.release()
             isReleased = true
         }
         (dispatcher.executor as java.util.concurrent.ExecutorService).shutdown()
     }
 
-    private companion object {
-        const val SAMPLE_RATE = 16000
+    companion object {
+        /** SenseVoice files (catalog `files` group), relative to the models folder; the desktop uses the same. */
+        const val MODEL = "asr-sv/model.int8.onnx"
+        const val TOKENS = "asr-sv/tokens.txt"
+        private const val SAMPLE_RATE = 16000
+
+        private fun toPcm(frame: FloatArray): ByteArray {
+            val bytes = ByteBuffer.allocate(frame.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+            bytes.asFloatBuffer().put(frame)
+            return bytes.array()
+        }
     }
 }

@@ -1,6 +1,7 @@
 package io.github.thanhngochoang.voicetrans.feature.asr
 
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.thanhngochoang.voicetrans.TestModels
 import io.github.thanhngochoang.voicetrans.WavReader
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -18,7 +19,7 @@ class AsrEngineTest {
 
     @Before
     fun setUp() {
-        engine = SenseVoiceAsrEngine(InstrumentationRegistry.getInstrumentation().targetContext.assets)
+        engine = SenseVoiceAsrEngine(TestModels.dir())
     }
 
     @After
@@ -77,6 +78,7 @@ class AsrEngineTest {
         engine.transcribe(source).collect {
             if (it is AsrEvent.Final && firstFinalEndMs < 0) firstFinalEndMs = it.endMs
         }
-        assertTrue("first Final.endMs=$firstFinalEndMs, expected <= 8500", firstFinalEndMs in 1..8_500)
+        // The shared segmenter caps a segment at 10 s.
+        assertTrue("first Final.endMs=$firstFinalEndMs, expected <= 10500", firstFinalEndMs in 1..10_500)
     }
 }
