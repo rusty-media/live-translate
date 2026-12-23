@@ -1,7 +1,7 @@
-//! Subword tokenizer interface shared by the NLLB and Marian ports.
+//! Subword tokenizer interface shared by the Marian and T5 tokenizers.
 
 pub trait SubwordTokenizer: Send + Sync {
-    /// Encodes raw text into the full encoder input, including any language prefix (NLLB) and the trailing eos.
+    /// Encodes raw text into the full encoder input, including any task prefix (T5 `en: `) and the trailing eos.
     fn encode(&self, text: &str) -> Vec<i64>;
     /// Decodes ids back into text, skipping special/control tokens.
     fn decode(&self, ids: &[i64]) -> String;

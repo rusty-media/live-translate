@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use voicetrans_core::nmt::{load_nllb, load_opus, TextEngine, TranslateMode};
+use voicetrans_core::nmt::{load_engine, TextEngine, TranslateMode, EN_MODEL_DIR, ZH_MODEL_DIR};
 use voicetrans_core::runtime;
 
 fn main() -> ExitCode {
@@ -31,8 +31,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let models = PathBuf::from(models);
     let env = runtime::init(&PathBuf::from(ort_lib))?;
     let mut engine = match lang.as_str() {
-        "en" => load_nllb(&env, &models.join("nmt/nllb-600m"))?,
-        "zh" => load_opus(&env, &models.join("nmt/opus-zh-vi"))?,
+        "en" => load_engine(&env, &models.join(EN_MODEL_DIR))?,
+        "zh" => load_engine(&env, &models.join(ZH_MODEL_DIR))?,
         other => return Err(format!("unknown language {other:?} (en or zh)").into()),
     };
     let text = std::fs::read_to_string(input)?;

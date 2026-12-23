@@ -1,13 +1,11 @@
 package io.github.thanhngochoang.voicetrans.feature.asr
 
+/**
+ * SenseVoice and VAD settings. Sentence cutting (pre-roll, pause length, segment cap, partial cadence) is not here:
+ * it lives in the shared Rust segmenter, so Android and the desktop cut sentences the same way.
+ */
 data class AsrConfig(
     val numThreads: Int = 2,
-    /** Streaming endpoint rule2: trailing silence that ends an utterance. 1.2 s (sherpa default) would break the 1 s budget. */
-    val rule2TrailingSilenceS: Float = 0.6f,
-    /** Streaming endpoint rule3: longest utterance before a Final is forced (12 s keeps continuous audio readable). */
-    val rule3MaxUtteranceS: Float = 12f,
-    val vadMinSilenceS: Float = 0.5f,
-    val vadMaxSpeechS: Float = 8f,
-    val partialEveryMs: Long = 800,
-    val preRollMs: Int = 300,
+    /** Silero speech probability above which a frame counts as speech (lower than the 0.5 default for music beds). */
+    val vadThreshold: Float = 0.35f,
 )

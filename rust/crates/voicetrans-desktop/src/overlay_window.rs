@@ -1008,10 +1008,8 @@ impl VoiceTransApp {
                     let ort_ok = model_manager::resolve_ort_lib_path(&self.models_dir).exists();
                     let sherpa_ok = model_manager::resolve_sherpa_c_api_path(&self.models_dir).exists();
                     let vad_ok = self.models_dir.join("vad/silero_vad.onnx").exists();
-                    let asr_ok = self.models_dir.join("asr/encoder-epoch-99-avg-1.int8.onnx").exists()
-                        && self.models_dir.join("asr/decoder-epoch-99-avg-1.onnx").exists()
-                        && self.models_dir.join("asr/joiner-epoch-99-avg-1.int8.onnx").exists()
-                        && self.models_dir.join("asr/tokens.txt").exists();
+                    let asr_ok = self.models_dir.join(model_manager::ASR_MODEL).exists()
+                        && self.models_dir.join(model_manager::ASR_TOKENS).exists();
                     let nmt_ok = model_manager::missing_nmt_files(&self.models_dir).is_empty();
 
                     ui.horizontal_wrapped(|ui| {
@@ -1019,7 +1017,7 @@ impl VoiceTransApp {
                             ("Sherpa Engine", sherpa_ok),
                             ("ONNX Runtime", ort_ok),
                             ("Silero VAD", vad_ok),
-                            ("Zipformer ASR", asr_ok),
+                            ("SenseVoice ASR", asr_ok),
                             ("Model dịch", nmt_ok),
                         ] {
                             let color = if ok { STATUS_GREEN } else { DANGER_RED };

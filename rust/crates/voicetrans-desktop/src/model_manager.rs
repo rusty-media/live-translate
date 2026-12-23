@@ -152,6 +152,10 @@ pub fn resolve_sherpa_c_api_path(models_dir: &Path) -> PathBuf {
     models_dir.join(sherpa_c_api_filename())
 }
 
+/// SenseVoice files (catalog `files` group), relative to the models folder.
+pub const ASR_MODEL: &str = "asr-sv/model.int8.onnx";
+pub const ASR_TOKENS: &str = "asr-sv/tokens.txt";
+
 pub fn check_missing_components(models_dir: &Path) -> Vec<String> {
     let mut missing = Vec::new();
     let ort_path = resolve_ort_lib_path(models_dir);
@@ -164,10 +168,8 @@ pub fn check_missing_components(models_dir: &Path) -> Vec<String> {
     }
     let required = [
         "vad/silero_vad.onnx",
-        "asr/tokens.txt",
-        "asr/encoder-epoch-99-avg-1.int8.onnx",
-        "asr/decoder-epoch-99-avg-1.onnx",
-        "asr/joiner-epoch-99-avg-1.int8.onnx",
+        ASR_MODEL,
+        ASR_TOKENS,
     ];
     for rel in required {
         if !models_dir.join(rel).exists() {
@@ -544,8 +546,8 @@ mod tests {
         let cfg: ModelsConfig = serde_json::from_str(MODELS_JSON_DEFAULT).unwrap();
         assert!(!cfg.nmt.is_empty());
         let dests: Vec<&str> = cfg.nmt.iter().map(|f| f.dest.as_str()).collect();
-        assert!(dests.contains(&"nmt/opus-zh-vi/encoder_model.onnx"));
-        assert!(dests.contains(&"nmt/nllb-600m/decoder_model_merged.onnx"));
+        assert!(dests.contains(&"nmt/hachimi-zh-vi/encoder_model.onnx"));
+        assert!(dests.contains(&"nmt/envit5/decoder_model_merged.onnx"));
         assert!(cfg.nmt.iter().all(|f| f.size > 0 && f.sha256.len() == 64));
     }
 
@@ -553,8 +555,9 @@ mod tests {
     fn missing_components_include_nmt_files() {
         let dir = empty_dir("missing");
         let missing = check_missing_components(&dir);
-        assert!(missing.iter().any(|m| m == "nmt/opus-zh-vi/meta.json"));
-        assert!(missing.iter().any(|m| m == "nmt/nllb-600m/sentencepiece.bpe.model"));
+        assert!(missing.iter().any(|m| m == "nmt/hachimi-zh-vi/meta.json"));
+        assert!(missing.iter().any(|m| m == "nmt/envit5/spiece.model"));
+        assert!(missing.iter().any(|m| m == ASR_MODEL));
         assert!(missing.iter().any(|m| m == "vad/silero_vad.onnx"));
 
         for rel in nmt_dests(&dir) {

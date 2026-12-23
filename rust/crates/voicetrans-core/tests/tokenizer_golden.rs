@@ -2,7 +2,7 @@ mod common;
 
 use serde::Deserialize;
 use voicetrans_core::nmt::marian::MarianTokenizer;
-use voicetrans_core::nmt::nllb::NllbTokenizer;
+use voicetrans_core::nmt::t5::T5Tokenizer;
 use voicetrans_core::nmt::tokenizer::SubwordTokenizer;
 use voicetrans_core::nmt::NmtMeta;
 
@@ -28,23 +28,20 @@ fn read_text(rel: &str) -> String {
     String::from_utf8(common::read_model(rel)).expect("utf8")
 }
 
-fn nllb_meta() -> NmtMeta {
-    NmtMeta::parse(&read_text("nmt/nllb-600m/meta.json")).unwrap()
-}
-
-fn nllb() -> NllbTokenizer {
-    let kept = std::fs::read_to_string(common::models_dir().join("nmt/nllb-600m/kept_ids.txt"))
-        .ok()
-        .map(|t| NllbTokenizer::read_kept_ids(&t));
-    NllbTokenizer::new(&common::read_model("nmt/nllb-600m/sentencepiece.bpe.model"), &nllb_meta(), kept).unwrap()
+fn t5() -> T5Tokenizer {
+    T5Tokenizer::new(
+        &common::read_model("nmt/envit5/spiece.model"),
+        &NmtMeta::parse(&read_text("nmt/envit5/meta.json")).unwrap(),
+    )
+    .unwrap()
 }
 
 fn marian() -> MarianTokenizer {
     MarianTokenizer::new(
-        &common::read_model("nmt/opus-zh-vi/source.spm"),
-        &common::read_model("nmt/opus-zh-vi/target.spm"),
-        &read_text("nmt/opus-zh-vi/vocab.json"),
-        &NmtMeta::parse(&read_text("nmt/opus-zh-vi/meta.json")).unwrap(),
+        &common::read_model("nmt/hachimi-zh-vi/source.spm"),
+        &common::read_model("nmt/hachimi-zh-vi/target.spm"),
+        &read_text("nmt/hachimi-zh-vi/vocab.json"),
+        &NmtMeta::parse(&read_text("nmt/hachimi-zh-vi/meta.json")).unwrap(),
     )
     .unwrap()
 }
@@ -64,40 +61,42 @@ fn check_decode(t: &dyn SubwordTokenizer, set: &GoldenSet) {
 }
 
 #[test]
-fn nllb_encode_matches_hf() {
-    check_encode(&nllb(), &goldens("nllb-600m"));
+fn t5_encode_matches_hf() {
+    check_encode(&t5(), &goldens("envit5"));
 }
 
 #[test]
-fn nllb_decode_matches_hf() {
-    check_decode(&nllb(), &goldens("nllb-600m"));
+fn t5_decode_matches_hf() {
+    check_decode(&t5(), &goldens("envit5"));
 }
 
 #[test]
 fn marian_encode_matches_hf() {
-    check_encode(&marian(), &goldens("opus-zh-vi"));
+    check_encode(&marian(), &goldens("hachimi-zh-vi"));
 }
 
 #[test]
 fn marian_decode_matches_hf() {
-    check_decode(&marian(), &goldens("opus-zh-vi"));
+    check_decode(&marian(), &goldens("hachimi-zh-vi"));
 }
 
 #[test]
-fn nllb_ignores_stale_kept_ids() {
-    let kept_path = common::models_dir().join("nmt/nllb-600m/kept_ids.txt");
-    let Ok(kept_text) = std::fs::read_to_string(&kept_path) else {
-        eprintln!("skipped: needs the trimmed model's kept_ids.txt");
-        return;
-    };
-    let kept = NllbTokenizer::read_kept_ids(&kept_text);
-    let mut meta = nllb_meta();
-    meta.src_lang_token = Some(256047);
-    meta.forced_bos = Some(256193);
-    let spm = common::read_model("nmt/nllb-600m/sentencepiece.bpe.model");
-    let plain = NllbTokenizer::new(&spm, &meta, None).unwrap();
-    let stale = NllbTokenizer::new(&spm, &meta, Some(kept)).unwrap();
-    let text = "The weather is lovely today.";
-    assert_eq!(plain.encode(text), stale.encode(text));
-    assert_eq!(stale.encode(text)[0], 256047);
+fn t5_adds_the_en_prefix_and_strips_the_vi_prefix() {
+    let t = t5();
+    // encode() prefixes "en: " (the "en" and ":" pieces); decode() keeps text that does not start with "vi:".
+    let ids = t.encode("Hello");
+    assert_eq!(t.decode(&ids), "en: Hello");
+    // Model output starts with "vi:", which decode() removes.
+    let out = t.encode("vi: Xin chào");
+    assert_eq!(t.decode(&out[2..]), "Xin chào");
+}
+
+#[test]
+fn t5_fuses_unknown_characters_into_one_unk() {
+    let tok = t5();
+    // Reference: HF tokenizer.json gives ... '▁the', '▁', '<unk>', '▁now', '</s>'
+    assert_eq!(
+        tok.encode("let's go to the 公司 now"),
+        vec![1055, 49804, 2473, 49820, 49775, 841, 84, 50, 49765, 2, 1456, 1]
+    );
 }

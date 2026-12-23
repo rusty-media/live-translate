@@ -10,6 +10,7 @@ mod model_manager;
 mod monitors;
 mod overlay_window;
 mod pipeline;
+mod sense_voice;
 mod platform;
 mod tray;
 

@@ -1,4 +1,5 @@
-//! Marian (OPUS-MT) tokenizer: SentencePiece unigram segmentation of the source side, ids from vocab.json
+//! Marian (OPUS-MT, HachimiMT) tokenizer: SentencePiece segmentation of the source side (unigram or BPE, as the model
+//! says), ids from vocab.json
 //! (port of `MarianTokenizer.kt`).
 
 use std::collections::HashMap;
@@ -6,10 +7,8 @@ use std::collections::HashMap;
 use crate::error::CoreError;
 
 use super::meta::NmtMeta;
-use super::spm::SentencePieceModel;
+use super::spm::{byte_piece, join_pieces, SentencePieceModel};
 use super::tokenizer::{normalize, SubwordTokenizer};
-
-const MAX_PIECE_CHARS: usize = 32;
 
 pub struct MarianTokenizer {
     src_sp: SentencePieceModel,
@@ -36,60 +35,30 @@ impl SubwordTokenizer for MarianTokenizer {
         if text.chars().all(char::is_whitespace) {
             return vec![self.eos];
         }
-        let chars: Vec<char> = normalize(text).chars().collect();
-        let n = chars.len();
-        let mut dp = vec![f32::NEG_INFINITY; n + 1];
-        let mut best_prev = vec![usize::MAX; n + 1];
-        dp[0] = 0.0;
-
-        for i in 0..n {
-            if dp[i] == f32::NEG_INFINITY {
-                continue;
-            }
-            let max_end = n.min(i + MAX_PIECE_CHARS);
-            let mut sub = String::new();
-            for end in (i + 1)..=max_end {
-                sub.push(chars[end - 1]);
-                if let Some(&idx) = self.src_sp.piece_to_index.get(&sub) {
-                    let score = dp[i] + self.src_sp.scores[idx];
-                    if score > dp[end] {
-                        dp[end] = score;
-                        best_prev[end] = i;
-                    }
-                }
-            }
-            // Fallback for a single character not in the piece vocabulary.
-            if dp[i + 1] == f32::NEG_INFINITY {
-                dp[i + 1] = dp[i] - 10000.0;
-                best_prev[i + 1] = i;
-            }
-        }
-
-        let mut pieces = Vec::new();
-        let mut cur = n;
-        while cur > 0 {
-            let prev = best_prev[cur];
-            pieces.push(chars[prev..cur].iter().collect::<String>());
-            cur = prev;
-        }
-        pieces.reverse();
+        let pieces = self.src_sp.pieces_of(&normalize(text));
 
         let unk_id = self.vocab.get("<unk>").copied().unwrap_or(self.unk);
-        let mut out: Vec<i64> = pieces.iter().map(|p| self.vocab.get(p).copied().unwrap_or(unk_id)).collect();
+        let mut out = Vec::with_capacity(pieces.len() + 1);
+        for p in &pieces {
+            match self.vocab.get(p) {
+                Some(&id) => out.push(id),
+                None if self.src_sp.byte_fallback => {
+                    out.extend(p.bytes().map(|b| self.vocab.get(&byte_piece(b)).copied().unwrap_or(unk_id)))
+                }
+                // SentencePiece fuses a run of unknown characters into one <unk>.
+                None if out.last() == Some(&unk_id) => {}
+                None => out.push(unk_id),
+            }
+        }
         out.push(self.eos);
         out
     }
 
     fn decode(&self, ids: &[i64]) -> String {
-        let mut sb = String::new();
-        for &id in ids {
-            if id == self.eos || id == self.unk || id == self.pad {
-                continue;
-            }
-            if let Some(p) = self.id_to_piece.get(&id) {
-                sb.push_str(p);
-            }
-        }
-        sb.replace('\u{2581}', " ").trim_matches(|c: char| c <= ' ').to_string()
+        join_pieces(
+            ids.iter()
+                .filter(|&&id| id != self.eos && id != self.unk && id != self.pad)
+                .filter_map(|id| self.id_to_piece.get(id).map(String::as_str)),
+        )
     }
 }

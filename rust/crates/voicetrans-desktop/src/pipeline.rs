@@ -1,8 +1,6 @@
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
-use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -15,12 +13,17 @@ use voicetrans_core::nmt::translator::{
     onnx_loader, LangEngineState, NmtTranslator, StateListener, DEFAULT_IDLE_UNLOAD,
 };
 use voicetrans_core::runtime;
+use voicetrans_core::segmenter::{SegmentEvent, Segmenter, SegmenterConfig, SAMPLE_RATE};
 use voicetrans_core::session::{Utterance, UtteranceKind};
 use voicetrans_core::translate::{
     CjkRatioLanguageDetector, LanguageDetector, SourceLang, SourceMode,
 };
 
 use crate::model_manager;
+use crate::sense_voice::SherpaSenseVoice;
+
+/// SenseVoice threads (the benchmark used 2; Android uses the same).
+const ASR_THREADS: i32 = 2;
 
 /// Translations always go into Vietnamese, offline.
 pub const TARGET_LANG: &str = "vi";
@@ -224,29 +227,22 @@ pub fn diag_inspect_models(models_dir: &Path) {
         Err(e) => eprintln!("  LOAD ERR: {e}"),
     }
 
-    let encoder_path = models_dir.join("asr/encoder-epoch-99-avg-1.int8.onnx");
-    let decoder_path = models_dir.join("asr/decoder-epoch-99-avg-1.onnx");
-    let joiner_path = models_dir.join("asr/joiner-epoch-99-avg-1.int8.onnx");
-    let tokens_path = models_dir.join("asr/tokens.txt");
-
-    match SherpaStreamingZipformer::load(
+    match SherpaSenseVoice::load(
         &sherpa_path,
-        &encoder_path,
-        &decoder_path,
-        &joiner_path,
-        &tokens_path,
+        &models_dir.join(model_manager::ASR_MODEL),
+        &models_dir.join(model_manager::ASR_TOKENS),
+        "",
+        ASR_THREADS,
     ) {
-        Ok(mut asr) => {
+        Ok(asr) => {
             let fake_audio: Vec<f32> = (0..16000).map(|i| (i as f32 * 0.05).sin() * 0.05).collect();
-            asr.accept_waveform(&fake_audio);
-            asr.decode_all_ready();
-            eprintln!("[diag-pipeline] Zipformer init & decode test OK: result='{}'", asr.get_text());
+            eprintln!("[diag-pipeline] SenseVoice init & decode test OK: result='{}'", asr.decode(&fake_audio));
         }
-        Err(e) => eprintln!("[diag-pipeline] Zipformer load err: {e}"),
+        Err(e) => eprintln!("[diag-pipeline] SenseVoice load err: {e}"),
     }
 }
 
-/// Audio → VAD → streaming ASR on this thread; each Final is emitted untranslated and queued for the
+/// Audio → VAD → segmenter → SenseVoice (offline ASR) on this thread; each Final is emitted untranslated and queued for the
 /// translation worker (Vietnamese, offline, through the shared core). The source language of a Final is
 /// `source_mode`'s fixed language, or detected from the text in `Auto`. The mode is fixed for the pipeline's
 /// lifetime: the app restarts the pipeline when the user changes it.
@@ -301,23 +297,16 @@ pub fn spawn_asr_translate_pipeline(
         };
 
         let sherpa_path = model_manager::resolve_sherpa_c_api_path(&models_dir);
-        let encoder_path = models_dir.join("asr/encoder-epoch-99-avg-1.int8.onnx");
-        let decoder_path = models_dir.join("asr/decoder-epoch-99-avg-1.onnx");
-        let joiner_path = models_dir.join("asr/joiner-epoch-99-avg-1.int8.onnx");
-        let tokens_path = models_dir.join("asr/tokens.txt");
-
-        let mut asr = match SherpaStreamingZipformer::load(
+        let asr = match SherpaSenseVoice::load(
             &sherpa_path,
-            &encoder_path,
-            &decoder_path,
-            &joiner_path,
-            &tokens_path,
+            &models_dir.join(model_manager::ASR_MODEL),
+            &models_dir.join(model_manager::ASR_TOKENS),
+            source_mode.fixed().map(asr_language).unwrap_or(""),
+            ASR_THREADS,
         ) {
             Ok(a) => a,
             Err(e) => {
-                let _ = event_tx.send(PipelineEvent::Warning(format!(
-                    "Lỗi nạp Sherpa Streaming Zipformer ASR: {e}"
-                )));
+                let _ = event_tx.send(PipelineEvent::Warning(format!("Lỗi nạp SenseVoice ASR: {e}")));
                 on_wake();
                 return;
             }
@@ -325,8 +314,7 @@ pub fn spawn_asr_translate_pipeline(
 
         let lang_det = CjkRatioLanguageDetector;
         let mut pcm_ring: Vec<f32> = Vec::with_capacity(16000);
-        let mut in_speech = false;
-        let mut silence_frames = 0usize;
+        let mut segmenter = Segmenter::new(SegmenterConfig::default());
         let mut last_partial = String::new();
         let mut last_drafted: Option<String> = None;
         // Offers a draft of the sentence being spoken when it has grown enough (Android's rule).
@@ -335,6 +323,49 @@ pub fn spawn_asr_translate_pipeline(
             if should_draft(text, last_drafted.as_deref(), lang) {
                 drafts.offer(text.to_string(), lang);
                 *last_drafted = Some(text.to_string());
+            }
+        };
+
+        let handle = |event: SegmentEvent,
+                          last_partial: &mut String,
+                          last_drafted: &mut Option<String>| match event {
+            SegmentEvent::Partial(samples) => {
+                let text = asr.decode(&samples);
+                if !text.is_empty() && text != *last_partial {
+                    *last_partial = text.clone();
+                    offer_draft(&text, last_drafted);
+                    let _ = event_tx.send(PipelineEvent::Partial(text));
+                    on_wake();
+                }
+            }
+            SegmentEvent::Final { samples, start, end } => {
+                let final_text = asr.decode(&samples);
+                last_partial.clear();
+                *last_drafted = None;
+                drafts.end_sentence();
+                if final_text.is_empty() {
+                    // Clears the grey partial of a segment that decoded to nothing.
+                    let _ = event_tx.send(PipelineEvent::Partial(String::new()));
+                    on_wake();
+                    return;
+                }
+                let src_lang = source_mode.fixed().unwrap_or_else(|| lang_det.detect(&final_text));
+                let id = next_utterance_id();
+                let utt = Utterance {
+                    id,
+                    kind: UtteranceKind::Speech,
+                    source: final_text.clone(),
+                    source_lang: src_lang,
+                    target_lang: TARGET_LANG.to_string(),
+                    translation: None,
+                    translation_failed: false,
+                    timestamp_ms: start * 1000 / SAMPLE_RATE as u64,
+                    end_ms: end * 1000 / SAMPLE_RATE as u64,
+                };
+                let _ = event_tx.send(PipelineEvent::Utterance(utt));
+                // Unbounded queue: never blocks this thread.
+                let _ = translate_tx.send((id, final_text, src_lang));
+                on_wake();
             }
         };
 
@@ -356,79 +387,30 @@ pub fn spawn_asr_translate_pipeline(
                 } else {
                     rms_energy(&frame) > 0.012
                 };
-
-                if is_speech {
-                    if !in_speech {
-                        in_speech = true;
+                let was_in_speech = segmenter.in_speech();
+                let event = segmenter.push(&frame, is_speech);
+                if was_in_speech && !segmenter.in_speech() {
+                    if let Some(v) = vad.as_mut() {
+                        v.reset();
                     }
-                    silence_frames = 0;
-                    asr.accept_waveform(&frame);
-                    asr.decode_all_ready();
-
-                    let partial = asr.get_text();
-                    let trimmed = partial.trim().to_string();
-                    if !trimmed.is_empty() && trimmed != last_partial {
-                        last_partial = trimmed.clone();
-                        offer_draft(&trimmed, &mut last_drafted);
-                        let _ = event_tx.send(PipelineEvent::Partial(trimmed));
-                        on_wake();
-                    }
-                } else if in_speech {
-                    silence_frames += 1;
-                    asr.accept_waveform(&frame);
-                    asr.decode_all_ready();
-
-                    let is_ep = asr.is_endpoint() || silence_frames >= 16; // ~500ms silence
-                    if is_ep {
-                        asr.input_finished();
-                        asr.decode_all_ready();
-                        let final_text = asr.get_text().trim().to_string();
-
-                        in_speech = false;
-                        silence_frames = 0;
-                        last_partial.clear();
-                        last_drafted = None;
-                        drafts.end_sentence();
-                        asr.reset();
-                        if let Some(v) = vad.as_mut() {
-                            v.reset();
-                        }
-
-                        if !final_text.is_empty() {
-                            let src_lang = source_mode
-                                .fixed()
-                                .unwrap_or_else(|| lang_det.detect(&final_text));
-                            let id = next_utterance_id();
-                            let utt = Utterance {
-                                id,
-                                kind: UtteranceKind::Speech,
-                                source: final_text.clone(),
-                                source_lang: src_lang,
-                                target_lang: TARGET_LANG.to_string(),
-                                translation: None,
-                                translation_failed: false,
-                                timestamp_ms: 0,
-                                end_ms: 0,
-                            };
-                            let _ = event_tx.send(PipelineEvent::Utterance(utt));
-                            // Unbounded queue: never blocks this thread.
-                            let _ = translate_tx.send((id, final_text, src_lang));
-                            on_wake();
-                        }
-                    } else {
-                        let partial = asr.get_text();
-                        let trimmed = partial.trim().to_string();
-                        if !trimmed.is_empty() && trimmed != last_partial {
-                            last_partial = trimmed.clone();
-                            offer_draft(&trimmed, &mut last_drafted);
-                            let _ = event_tx.send(PipelineEvent::Partial(trimmed));
-                            on_wake();
-                        }
-                    }
+                }
+                if let Some(event) = event {
+                    handle(event, &mut last_partial, &mut last_drafted);
                 }
             }
         }
+        if let Some(event) = segmenter.flush() {
+            handle(event, &mut last_partial, &mut last_drafted);
+        }
     })
+}
+
+/// SenseVoice's language hint for a fixed source mode ("" = auto-detect).
+fn asr_language(lang: SourceLang) -> &'static str {
+    match lang {
+        SourceLang::En => "en",
+        SourceLang::Zh => "zh",
+    }
 }
 
 fn rms_energy(samples: &[f32]) -> f32 {
@@ -544,322 +526,6 @@ impl SileroVad {
         };
 
         Ok(prob >= 0.40)
-    }
-}
-
-#[repr(C)]
-struct SherpaOnnxFeatureConfig {
-    sample_rate: i32,
-    feature_dim: i32,
-}
-
-#[repr(C)]
-struct SherpaOnnxOnlineTransducerModelConfig {
-    encoder: *const c_char,
-    decoder: *const c_char,
-    joiner: *const c_char,
-}
-
-#[repr(C)]
-struct SherpaOnnxOnlineParaformerModelConfig {
-    encoder: *const c_char,
-    decoder: *const c_char,
-}
-
-#[repr(C)]
-struct SherpaOnnxOnlineZipformer2CtcModelConfig {
-    model: *const c_char,
-}
-
-#[repr(C)]
-struct SherpaOnnxOnlineModelConfig {
-    transducer: SherpaOnnxOnlineTransducerModelConfig,
-    paraformer: SherpaOnnxOnlineParaformerModelConfig,
-    zipformer2_ctc: SherpaOnnxOnlineZipformer2CtcModelConfig,
-    tokens: *const c_char,
-    num_threads: i32,
-    provider: *const c_char,
-    debug: i32,
-    model_type: *const c_char,
-    modeling_unit: *const c_char,
-    bpe_vocab: *const c_char,
-    tokens_buf: *const c_char,
-    tokens_buf_size: i32,
-    nemo_ctc_model: *const c_char,
-    t_one_ctc_model: *const c_char,
-}
-
-#[repr(C)]
-struct SherpaOnnxOnlineCtcFstDecoderConfig {
-    graph: *const c_char,
-    max_active: i32,
-}
-
-#[repr(C)]
-struct SherpaOnnxHomophoneReplacerConfig {
-    dict_dir: *const c_char,
-    lexicon: *const c_char,
-    rule_fsts: *const c_char,
-}
-
-#[repr(C)]
-struct SherpaOnnxOnlineRecognizerConfig {
-    feat_config: SherpaOnnxFeatureConfig,
-    model_config: SherpaOnnxOnlineModelConfig,
-    decoding_method: *const c_char,
-    max_active_paths: i32,
-    enable_endpoint: i32,
-    rule1_min_trailing_silence: f32,
-    rule2_min_trailing_silence: f32,
-    rule3_min_utterance_length: f32,
-    hotwords_file: *const c_char,
-    hotwords_score: f32,
-    ctc_fst_decoder_config: SherpaOnnxOnlineCtcFstDecoderConfig,
-    rule_fsts: *const c_char,
-    rule_fars: *const c_char,
-    blank_penalty: f32,
-    hotwords_buf: *const c_char,
-    hotwords_buf_size: i32,
-    hr: SherpaOnnxHomophoneReplacerConfig,
-}
-
-#[repr(C)]
-struct SherpaOnnxOnlineRecognizerResult {
-    text: *const c_char,
-    tokens: *const c_char,
-    tokens_arr: *const *const c_char,
-    timestamps: *mut f32,
-    count: i32,
-    json: *const c_char,
-}
-
-type FnCreateOnlineRecognizer =
-    unsafe extern "C" fn(*const SherpaOnnxOnlineRecognizerConfig) -> *mut c_void;
-type FnDestroyOnlineRecognizer = unsafe extern "C" fn(*mut c_void);
-type FnCreateOnlineStream = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-type FnDestroyOnlineStream = unsafe extern "C" fn(*mut c_void);
-type FnOnlineStreamAcceptWaveform =
-    unsafe extern "C" fn(*mut c_void, i32, *const f32, i32);
-type FnIsOnlineStreamReady = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
-type FnDecodeOnlineStream = unsafe extern "C" fn(*mut c_void, *mut c_void);
-type FnOnlineStreamIsEndpoint = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
-type FnOnlineStreamReset = unsafe extern "C" fn(*mut c_void, *mut c_void);
-type FnOnlineStreamInputFinished = unsafe extern "C" fn(*mut c_void);
-type FnGetOnlineStreamResult =
-    unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const SherpaOnnxOnlineRecognizerResult;
-type FnDestroyOnlineRecognizerResult =
-    unsafe extern "C" fn(*const SherpaOnnxOnlineRecognizerResult);
-
-pub struct SherpaStreamingZipformer {
-    _lib: Arc<libloading::Library>,
-    recognizer: *mut c_void,
-    stream: *mut c_void,
-    fn_destroy_recognizer: FnDestroyOnlineRecognizer,
-    fn_destroy_stream: FnDestroyOnlineStream,
-    fn_accept_waveform: FnOnlineStreamAcceptWaveform,
-    fn_is_ready: FnIsOnlineStreamReady,
-    fn_decode: FnDecodeOnlineStream,
-    fn_is_endpoint: FnOnlineStreamIsEndpoint,
-    fn_reset: FnOnlineStreamReset,
-    fn_input_finished: FnOnlineStreamInputFinished,
-    fn_get_result: FnGetOnlineStreamResult,
-    fn_destroy_result: FnDestroyOnlineRecognizerResult,
-}
-
-unsafe impl Send for SherpaStreamingZipformer {}
-
-impl SherpaStreamingZipformer {
-    pub fn load(
-        lib_path: &Path,
-        encoder_path: &Path,
-        decoder_path: &Path,
-        joiner_path: &Path,
-        tokens_path: &Path,
-    ) -> Result<Self, String> {
-        let lib = unsafe {
-            libloading::Library::new(lib_path)
-                .map_err(|e| format!("Không thể nạp thư viện {}: {e}", lib_path.display()))?
-        };
-        let lib = Arc::new(lib);
-
-        let fn_create_recognizer: FnCreateOnlineRecognizer = unsafe {
-            *lib.get(b"SherpaOnnxCreateOnlineRecognizer")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_destroy_recognizer: FnDestroyOnlineRecognizer = unsafe {
-            *lib.get(b"SherpaOnnxDestroyOnlineRecognizer")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_create_stream: FnCreateOnlineStream = unsafe {
-            *lib.get(b"SherpaOnnxCreateOnlineStream")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_destroy_stream: FnDestroyOnlineStream = unsafe {
-            *lib.get(b"SherpaOnnxDestroyOnlineStream")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_accept_waveform: FnOnlineStreamAcceptWaveform = unsafe {
-            *lib.get(b"SherpaOnnxOnlineStreamAcceptWaveform")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_is_ready: FnIsOnlineStreamReady = unsafe {
-            *lib.get(b"SherpaOnnxIsOnlineStreamReady")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_decode: FnDecodeOnlineStream = unsafe {
-            *lib.get(b"SherpaOnnxDecodeOnlineStream")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_is_endpoint: FnOnlineStreamIsEndpoint = unsafe {
-            *lib.get(b"SherpaOnnxOnlineStreamIsEndpoint")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_reset: FnOnlineStreamReset = unsafe {
-            *lib.get(b"SherpaOnnxOnlineStreamReset")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_input_finished: FnOnlineStreamInputFinished = unsafe {
-            *lib.get(b"SherpaOnnxOnlineStreamInputFinished")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_get_result: FnGetOnlineStreamResult = unsafe {
-            *lib.get(b"SherpaOnnxGetOnlineStreamResult")
-                .map_err(|e| e.to_string())?
-        };
-        let fn_destroy_result: FnDestroyOnlineRecognizerResult = unsafe {
-            *lib.get(b"SherpaOnnxDestroyOnlineRecognizerResult")
-                .map_err(|e| e.to_string())?
-        };
-
-        let c_encoder = CString::new(encoder_path.to_string_lossy().as_bytes())
-            .map_err(|e| e.to_string())?;
-        let c_decoder = CString::new(decoder_path.to_string_lossy().as_bytes())
-            .map_err(|e| e.to_string())?;
-        let c_joiner = CString::new(joiner_path.to_string_lossy().as_bytes())
-            .map_err(|e| e.to_string())?;
-        let c_tokens = CString::new(tokens_path.to_string_lossy().as_bytes())
-            .map_err(|e| e.to_string())?;
-        let c_provider = CString::new("cpu").unwrap();
-        let c_model_type = CString::new("zipformer").unwrap();
-        let c_method = CString::new("greedy_search").unwrap();
-
-        let mut config: SherpaOnnxOnlineRecognizerConfig = unsafe { std::mem::zeroed() };
-        config.feat_config.sample_rate = 16000;
-        config.feat_config.feature_dim = 80;
-        config.model_config.transducer.encoder = c_encoder.as_ptr();
-        config.model_config.transducer.decoder = c_decoder.as_ptr();
-        config.model_config.transducer.joiner = c_joiner.as_ptr();
-        config.model_config.tokens = c_tokens.as_ptr();
-        config.model_config.num_threads = 2;
-        config.model_config.provider = c_provider.as_ptr();
-        config.model_config.model_type = c_model_type.as_ptr();
-        config.decoding_method = c_method.as_ptr();
-        config.enable_endpoint = 1;
-        config.rule1_min_trailing_silence = 2.4;
-        config.rule2_min_trailing_silence = 0.6;
-        config.rule3_min_utterance_length = 12.0;
-
-        let recognizer = unsafe { fn_create_recognizer(&config) };
-        if recognizer.is_null() {
-            return Err("SherpaOnnxCreateOnlineRecognizer trả về NULL".into());
-        }
-
-        let stream = unsafe { fn_create_stream(recognizer) };
-        if stream.is_null() {
-            unsafe { fn_destroy_recognizer(recognizer) };
-            return Err("SherpaOnnxCreateOnlineStream trả về NULL".into());
-        }
-
-        Ok(Self {
-            _lib: lib,
-            recognizer,
-            stream,
-            fn_destroy_recognizer,
-            fn_destroy_stream,
-            fn_accept_waveform,
-            fn_is_ready,
-            fn_decode,
-            fn_is_endpoint,
-            fn_reset,
-            fn_input_finished,
-            fn_get_result,
-            fn_destroy_result,
-        })
-    }
-
-    pub fn accept_waveform(&mut self, samples: &[f32]) {
-        if !self.stream.is_null() && !samples.is_empty() {
-            unsafe {
-                (self.fn_accept_waveform)(
-                    self.stream,
-                    16000,
-                    samples.as_ptr(),
-                    samples.len() as i32,
-                );
-            }
-        }
-    }
-
-    pub fn decode_all_ready(&mut self) {
-        if !self.recognizer.is_null() && !self.stream.is_null() {
-            unsafe {
-                while (self.fn_is_ready)(self.recognizer, self.stream) != 0 {
-                    (self.fn_decode)(self.recognizer, self.stream);
-                }
-            }
-        }
-    }
-
-    pub fn get_text(&self) -> String {
-        if self.recognizer.is_null() || self.stream.is_null() {
-            return String::new();
-        }
-        unsafe {
-            let res = (self.fn_get_result)(self.recognizer, self.stream);
-            if res.is_null() {
-                return String::new();
-            }
-            let text = if (*res).text.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr((*res).text).to_string_lossy().to_string()
-            };
-            (self.fn_destroy_result)(res);
-            text
-        }
-    }
-
-    pub fn is_endpoint(&self) -> bool {
-        if self.recognizer.is_null() || self.stream.is_null() {
-            false
-        } else {
-            unsafe { (self.fn_is_endpoint)(self.recognizer, self.stream) != 0 }
-        }
-    }
-
-    pub fn input_finished(&mut self) {
-        if !self.stream.is_null() {
-            unsafe { (self.fn_input_finished)(self.stream) };
-        }
-    }
-
-    pub fn reset(&mut self) {
-        if !self.recognizer.is_null() && !self.stream.is_null() {
-            unsafe { (self.fn_reset)(self.recognizer, self.stream) };
-        }
-    }
-}
-
-impl Drop for SherpaStreamingZipformer {
-    fn drop(&mut self) {
-        if !self.stream.is_null() {
-            unsafe { (self.fn_destroy_stream)(self.stream) };
-            self.stream = std::ptr::null_mut();
-        }
-        if !self.recognizer.is_null() {
-            unsafe { (self.fn_destroy_recognizer)(self.recognizer) };
-            self.recognizer = std::ptr::null_mut();
-        }
     }
 }
 
@@ -983,7 +649,7 @@ mod tests {
     #[test]
     fn worker_reports_a_failed_model_load() {
         let loader: EngineLoader =
-            Arc::new(|_| Err(CoreError::ModelFiles("nmt/opus-zh-vi/meta.json: missing".into())));
+            Arc::new(|_| Err(CoreError::ModelFiles("nmt/hachimi-zh-vi/meta.json: missing".into())));
         let translator = NmtTranslator::new(loader, Duration::from_secs(60), None);
         let (req_tx, req_rx) = std_mpsc::channel();
         let (ev_tx, ev_rx) = std_mpsc::channel();

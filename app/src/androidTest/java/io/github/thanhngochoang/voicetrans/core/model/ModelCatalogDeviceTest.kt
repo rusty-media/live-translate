@@ -12,7 +12,7 @@ class ModelCatalogDeviceTest {
     @Test fun bundledCatalogParsesOnDevice() {
         val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
         val catalog = ModelCatalog.parse(assets.open(ModelModule.CATALOG_ASSET).bufferedReader().use { it.readText() })
-        assertTrue(catalog.files.size >= 17)
-        assertTrue(catalog.files.any { it.dest == "nmt/nllb-600m/encoder_model.onnx" })
+        assertTrue(catalog.files.size >= 15)
+        assertTrue(catalog.files.any { it.dest == "nmt/envit5/encoder_model.onnx" })
     }
 }

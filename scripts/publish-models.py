@@ -6,7 +6,7 @@
 
 Without --upload it only writes app/src/main/assets/models/models.json and the release notes
 (build/model-release-notes.md). With --upload it also creates the release in MODEL_REPO with `gh` and uploads
-the files. Release assets cannot contain "/", so "asr/tokens.txt" is uploaded as "asr.tokens.txt".
+the files. Release assets cannot contain "/", so "asr-sv/tokens.txt" is uploaded as "asr-sv.tokens.txt".
 """
 import hashlib
 import json
@@ -22,37 +22,34 @@ MODEL_REPO = "thanhngochoang/image-generator-model"
 
 # Speech models, read by the Android app and by the desktop apps ("files" in models.json).
 SPEECH = [
-    "asr/encoder-epoch-99-avg-1.int8.onnx",
-    "asr/decoder-epoch-99-avg-1.onnx",
-    "asr/joiner-epoch-99-avg-1.int8.onnx",
-    "asr/tokens.txt",
+    "asr-sv/model.int8.onnx",
+    "asr-sv/tokens.txt",
     "vad/silero_vad.onnx",
     "tagging/model.int8.onnx",
     "tagging/class_labels_indices.csv",
 ]
 # Translation models, Android only ("nmt" in models.json). Only the files the app opens.
 NMT = [
-    "nmt/nllb-600m/meta.json",
-    "nmt/nllb-600m/encoder_model.onnx",
-    "nmt/nllb-600m/decoder_model_merged.onnx",
-    "nmt/nllb-600m/sentencepiece.bpe.model",
-    "nmt/nllb-600m/kept_ids.txt",
-    "nmt/opus-zh-vi/meta.json",
-    "nmt/opus-zh-vi/encoder_model.onnx",
-    "nmt/opus-zh-vi/decoder_model_merged.onnx",
-    "nmt/opus-zh-vi/source.spm",
-    "nmt/opus-zh-vi/target.spm",
-    "nmt/opus-zh-vi/vocab.json",
+    "nmt/envit5/meta.json",
+    "nmt/envit5/encoder_model.onnx",
+    "nmt/envit5/decoder_model_merged.onnx",
+    "nmt/envit5/spiece.model",
+    "nmt/hachimi-zh-vi/meta.json",
+    "nmt/hachimi-zh-vi/encoder_model.onnx",
+    "nmt/hachimi-zh-vi/decoder_model_merged.onnx",
+    "nmt/hachimi-zh-vi/source.spm",
+    "nmt/hachimi-zh-vi/target.spm",
+    "nmt/hachimi-zh-vi/vocab.json",
 ]
 
 SOURCES = """\
 | Files | Source | Licence |
 |---|---|---|
-| `asr.*` | sherpa-onnx streaming Zipformer bilingual zh-en 2023-02-20 (k2-fsa/sherpa-onnx `asr-models`), int8 encoder and joiner | see the upstream model card |
+| `asr-sv.*` | SenseVoice Small zh-en-ja-ko-yue 2024-07-17 int8 (k2-fsa/sherpa-onnx `asr-models`), used for English and Chinese | FunASR model licence (see the upstream model card) |
 | `vad.silero_vad.onnx` | Silero VAD (k2-fsa/sherpa-onnx `asr-models`) | MIT |
 | `tagging.*` | CED tiny audio tagging 2024-04-19 (k2-fsa/sherpa-onnx `audio-tagging-models`), int8 | Apache-2.0 |
-| `nmt.nllb-600m.*` | facebook/nllb-200-distilled-600M, vocabulary cut to the ~36.5k English + Vietnamese pieces (`kept_ids.txt` maps model ids to the original ids), exported to ONNX, int8 dynamic quantization | CC-BY-NC-4.0 (non-commercial use only) |
-| `nmt.opus-zh-vi.*` | Helsinki-NLP/opus-mt-zh-vi exported to ONNX, int8 dynamic quantization | Apache-2.0 |
+| `nmt.envit5.*` | VietAI/envit5-translation (T5 base) exported to ONNX, int8 dynamic quantization, graph pre-optimized for ONNX Runtime 1.28 | OpenRAIL |
+| `nmt.hachimi-zh-vi.*` | ngocdang83/HachimiMT-60-zh-vi (Marian) exported to ONNX, int8 dynamic quantization, graph pre-optimized for ONNX Runtime 1.28 | CC-BY-4.0 |
 """
 
 

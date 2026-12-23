@@ -23,24 +23,25 @@ fn meta_rejects_missing_model() {
 }
 
 #[test]
-fn meta_parses_published_nllb() {
-    let bytes = common::read_model("nmt/nllb-600m/meta.json");
+fn meta_parses_published_envit5() {
+    let bytes = common::read_model("nmt/envit5/meta.json");
     let m = NmtMeta::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
-    assert_eq!(m.model, "nllb-600m");
-    assert_eq!(m.eos, 2);
+    assert_eq!(m.model, "envit5-translation");
+    assert_eq!(m.eos, 1);
     assert_eq!(m.past_input_names.len(), 4 * m.num_layers);
 }
 
 #[test]
-fn spm_loads_nllb_pieces() {
-    let spm = SentencePieceModel::load(&common::read_model("nmt/nllb-600m/sentencepiece.bpe.model")).unwrap();
-    assert!(spm.pieces.len() > 200_000, "{}", spm.pieces.len());
+fn spm_loads_envit5_as_bpe() {
+    let spm = SentencePieceModel::load(&common::read_model("nmt/envit5/spiece.model")).unwrap();
+    assert_eq!(spm.pieces.len(), 50_000);
     assert_eq!(spm.pieces.len(), spm.scores.len());
-    assert!(spm.piece_to_index.contains_key("▁"));
+    assert!(spm.is_bpe);
 }
 
 #[test]
-fn spm_loads_opus_source() {
-    let spm = SentencePieceModel::load(&common::read_model("nmt/opus-zh-vi/source.spm")).unwrap();
+fn spm_loads_hachimi_source_as_bpe() {
+    let spm = SentencePieceModel::load(&common::read_model("nmt/hachimi-zh-vi/source.spm")).unwrap();
     assert!(spm.pieces.len() > 10_000, "{}", spm.pieces.len());
+    assert!(spm.is_bpe);
 }
