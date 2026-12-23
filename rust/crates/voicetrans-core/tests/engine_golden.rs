@@ -1,4 +1,4 @@
-//! Port of `NmtEngineGoldenTest.kt`: the real NLLB and OPUS models through ONNX Runtime.
+//! Port of `NmtEngineGoldenTest.kt`: the real envit5 (EN) and HachimiMT (ZH) models through ONNX Runtime.
 //!
 //! The ORT tests are `#[ignore]`: run them with `VOICETRANS_ORT_LIB=… VOICETRANS_MODELS_DIR=… cargo test -p
 //! voicetrans-core --test engine_golden -- --ignored`. int8 kernels round differently on each runtime build and CPU,
@@ -10,9 +10,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde::Deserialize;
 use voicetrans_core::chrf::sentence_chrf;
-use voicetrans_core::nmt::engine::{
-    load_nllb, load_opus, TextEngine, TextEngineImpl, TranslateMode,
-};
+use voicetrans_core::nmt::engine::{load_engine, TextEngine, TextEngineImpl, TranslateMode};
+use voicetrans_core::nmt::{EN_MODEL_DIR, ZH_MODEL_DIR};
 use voicetrans_core::runtime;
 
 const LINE_CHRF_FLOOR: f64 = 40.0;
@@ -28,16 +27,16 @@ struct SuiteItem {
 }
 
 struct Engines {
-    nllb: TextEngineImpl,
-    opus: TextEngineImpl,
+    en: TextEngineImpl,
+    zh: TextEngineImpl,
 }
 
 impl Engines {
     fn for_lang(&mut self, lang: &str) -> &mut TextEngineImpl {
         if lang == "EN" {
-            &mut self.nllb
+            &mut self.en
         } else {
-            &mut self.opus
+            &mut self.zh
         }
     }
 }
@@ -50,9 +49,9 @@ fn engines() -> MutexGuard<'static, Engines> {
             let lib = common::ort_lib().expect("set VOICETRANS_ORT_LIB to libonnxruntime");
             let env = runtime::init(&lib).expect("ORT init");
             let models = common::models_dir();
-            let nllb = load_nllb(&env, &models.join("nmt/nllb-600m")).expect("load NLLB");
-            let opus = load_opus(&env, &models.join("nmt/opus-zh-vi")).expect("load OPUS");
-            Mutex::new(Engines { nllb, opus })
+            let en = load_engine(&env, &models.join(EN_MODEL_DIR)).expect("load EN model");
+            let zh = load_engine(&env, &models.join(ZH_MODEL_DIR)).expect("load ZH model");
+            Mutex::new(Engines { en, zh })
         })
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -153,10 +152,10 @@ fn long_line_ends_with_eos() {
         .find(|i| i.id == "rf02_long_en")
         .expect("rf02_long_en");
     let mut eng = engines();
-    let nllb = &mut eng.nllb;
-    let input = nllb.tokenizer().encode(&item.text);
-    let eos = nllb.engine().meta().eos;
-    let out = nllb
+    let en = &mut eng.en;
+    let input = en.tokenizer().encode(&item.text);
+    let eos = en.engine().meta().eos;
+    let out = en
         .engine_mut()
         .generate(&input, 4, 128)
         .expect("generate");
@@ -177,19 +176,19 @@ fn long_line_ends_with_eos() {
 fn edge_lines_translate() {
     let mut eng = engines();
     assert_eq!(
-        eng.nllb
+        eng.en
             .translate("", TranslateMode::Final)
             .expect("empty EN"),
         ""
     );
     assert_eq!(
-        eng.opus
+        eng.zh
             .translate("", TranslateMode::Final)
             .expect("empty ZH"),
         ""
     );
     assert_eq!(
-        eng.nllb
+        eng.en
             .translate("  \n ", TranslateMode::Draft)
             .expect("blank EN"),
         ""

@@ -21,27 +21,23 @@ fi
 exec "$PY" "$0" "$@"
 """
 """
-Builds the two translation models the Android app downloads, into build/models/nmt/:
-
-- opus-zh-vi: Helsinki-NLP/opus-mt-zh-vi -> ONNX -> int8 (dynamic, per channel, every supported op) ~146 MB.
-  Same quality as fp32 on FLORES-200 zh->vi (chrF++ 30.1 vs 29.8) at a quarter of the size.
-- nllb-600m: facebook/nllb-200-distilled-600M with its 256k vocabulary cut to the ~36.5k pieces English and
-  Vietnamese use (pieces seen in OPUS-100 en-vi + FLORES dev, every Latin/Vietnamese single character, the special
-  and the eng_Latn/vie_Latn tokens) -> ONNX -> int8 ~481 MB (was 1157 MB). kept_ids.txt lists the original
-  Hugging Face id of each model id; the app's NllbTokenizer maps through it.
-
+Builds the two translation models the apps download, into build/models/nmt/ (chosen 2026-12-24 by
+build/bench, see docs/superpowers/specs/2026-12-24-unified-models.md):
+- envit5 (English): VietAI/envit5-translation (T5 base, 275M, OpenRAIL) -> ONNX -> int8 ~316 MB. Input `en: <text>`,
+  output `vi: <text>`. FLORES-200 devtest[:200] chrF++ 60.9 fp32 (NLLB-600M: 57.4) and clearly better on spoken lines.
+- hachimi-zh-vi (Chinese): ngocdang83/HachimiMT-60-zh-vi (Marian, 57M, 8+2 layers, CC-BY-4.0) -> ONNX -> int8 ~82 MB.
+  FLORES chrF++ 40.3 (OPUS-MT zh-vi: 29.8), much better on drama dialogue, about 3x faster.
 Then writes meta.json files, the tokenizer/translation goldens and runs a quality check on FLORES devtest.
-Usage: scripts/export-nmt.py   (needs network for Hugging Face, OPUS-100 and FLORES on the first run)
+scripts/build-models.sh then rewrites the ONNX files with the apps' ONNX Runtime graph optimizations (ort_preopt).
+Usage: scripts/export-nmt.py [--goldens-only]   (needs network for Hugging Face and FLORES on the first run)
 """
 import io
 import json
-import pickle
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
-import unicodedata
 import urllib.request
 from pathlib import Path
 
@@ -53,13 +49,14 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = ROOT / "build" / "models"
-NLLB_DIR = ASSETS_DIR / "nmt" / "nllb-600m"
-OPUS_DIR = ASSETS_DIR / "nmt" / "opus-zh-vi"
+EN_DIR = ASSETS_DIR / "nmt" / "envit5"
+ZH_DIR = ASSETS_DIR / "nmt" / "hachimi-zh-vi"
 WORK = ROOT / "build" / "nmt-work"
 TEST_RES_DIR = ROOT / "app" / "src" / "test" / "resources" / "nmt"
 ANDR_ASSETS_DIR = ROOT / "app" / "src" / "androidTest" / "assets" / "nmt"
-NLLB_HF = "facebook/nllb-200-distilled-600M"
-OPUS_HF = "Helsinki-NLP/opus-mt-zh-vi"
+EN_HF = "VietAI/envit5-translation"
+ZH_HF = "ngocdang83/HachimiMT-60-zh-vi"
+EN_PREFIX = "en: "
 
 # Suite lines from spike
 SUITE_EN = [
@@ -121,11 +118,12 @@ REVIEW_FOCUS_LINES = [
 ]
 
 
-# Quality floors (chrF++ on FLORES devtest[:200], beam 4), measured 2026-11-30 with Python ORT 1.32: NLLB trimmed int8
-# 57.25, OPUS int8 30.09. On the Android ORT 1.28.2 runtime (emulator) OPUS int8 scored 29.40 and fp32 29.75: int8 results
-# vary by runtime and CPU, so the device tests (NmtEngineGoldenTest) compare by chrF, not exact text.
-NLLB_CHRF_FLOOR = 56.5
-OPUS_CHRF_FLOOR = 29.5
+# Quality floors (chrF++ on FLORES devtest[:200], beam 4), measured 2026-12-24 with Python ORT 1.32 on the int8
+# exports: envit5 60.9 fp32, Hachimi 40.3 fp32 (int8 within ~0.5). int8 results vary by runtime and CPU, so the device
+# tests (NmtEngineGoldenTest) compare by chrF, not exact text.
+EN_CHRF_FLOOR = 59.0
+ZH_CHRF_FLOOR = 38.5
+
 
 def check_size(model_name: str, model_dir: Path, max_bytes: int):
     onnx_files = list(model_dir.glob("*.onnx"))
@@ -161,40 +159,47 @@ def past_input_names(decoder: Path):
     return [i.name for i in m.graph.input if i.name.startswith("past_key_values.")]
 
 
-def export_opus():
-    print("\n=== OPUS-MT zh-vi: export + int8 ===")
-    OPUS_DIR.mkdir(parents=True, exist_ok=True)
+def export_model(hf_id: str, dst: Path, files, max_bytes: int):
+    """Downloads `hf_id`, exports it to ONNX with past, int8-quantizes and merges the decoders into `dst`."""
+    dst.mkdir(parents=True, exist_ok=True)
     from huggingface_hub import snapshot_download
     # Download in this process (TLS trust store above), then export from the local copy.
-    src = snapshot_download(OPUS_HF, allow_patterns=["*.json", "*.spm", "pytorch_model.bin", "*.txt"])
+    src = Path(snapshot_download(hf_id, allow_patterns=["*.json", "*.spm", "*.model", "*.safetensors", "pytorch_model.bin", "*.txt"]))
     with tempfile.TemporaryDirectory() as tmp:
         tmp_p = Path(tmp)
-        export_onnx(src, tmp_p)
-        quantize_and_merge(tmp_p, OPUS_DIR)
-        for f in ("source.spm", "target.spm", "vocab.json", "config.json", "generation_config.json", "tokenizer_config.json"):
-            shutil.copy(tmp_p / f, OPUS_DIR / f)
-    check_size("OPUS", OPUS_DIR, 200 * 1000 * 1000)
-    meta = {
-        "model": "opus-zh-vi", "eos": 0, "pad": 65000, "unk": 1, "decoderStart": 65000,
-        "forcedBos": None, "srcLangToken": None, "badWords": [[65000]], "forcedEosAtMax": True,
-        "lengthPenalty": 1.0, "earlyStopping": True, "numLayers": 6, "numHeads": 8, "headDim": 64,
-        "pastInputNames": past_input_names(OPUS_DIR / "decoder_model_merged.onnx"),
-    }
-    (OPUS_DIR / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-    print("Wrote OPUS meta.json")
+        export_onnx(str(src), tmp_p)
+        quantize_and_merge(tmp_p, dst)
+        for f in files:
+            shutil.copy(tmp_p / f if (tmp_p / f).exists() else src / f, dst / f)
+    check_size(hf_id, dst, max_bytes)
 
 
-# ---- NLLB vocabulary trimming -------------------------------------------------------------------------------
+def write_meta(dst: Path, meta: dict):
+    meta = dict(meta, forcedBos=None, srcLangToken=None, lengthPenalty=1.0, earlyStopping=True,
+                pastInputNames=past_input_names(dst / "decoder_model_merged.onnx"))
+    (dst / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"Wrote {dst.name}/meta.json")
 
-def hf_id(sp_index: int) -> int:
-    """SentencePiece index -> Hugging Face/fairseq id (same offset as NllbTokenizer.kt)."""
-    return {0: 3, 1: 0, 2: 2}.get(sp_index, sp_index + 1)
+
+def export_en():
+    print("\n=== envit5 (EN->VI): export + int8 ===")
+    # tokenizer.json is the repo's fast tokenizer, the one the model card uses; the slow T5Tokenizer's legacy mode
+    # tokenizes "en:" differently. The apps do not download it (scripts/publish-models.py), only the goldens use it.
+    export_model(EN_HF, EN_DIR, ("spiece.model", "tokenizer.json", "config.json", "generation_config.json",
+                                 "tokenizer_config.json", "special_tokens_map.json"), 340 * 1000 * 1000)
+    # T5: pad 0 is also the decoder start; eos 1, unk 2. 12 decoder layers, 12 heads of 64.
+    write_meta(EN_DIR, {"model": "envit5-translation", "eos": 1, "pad": 0, "unk": 2, "decoderStart": 0,
+                        "badWords": [], "forcedEosAtMax": False, "numLayers": 12, "numHeads": 12, "headDim": 64})
 
 
-def latin_or_vietnamese(ch: str) -> bool:
-    o = ord(ch)
-    return (o < 0x250 or 0x1E00 <= o <= 0x1EFF or 0x2000 <= o <= 0x206F or 0x20A0 <= o <= 0x20CF
-            or 0x300 <= o <= 0x36F or 0x2100 <= o <= 0x214F or 0x2190 <= o <= 0x21FF or 0x2200 <= o <= 0x22FF)
+def export_zh():
+    print("\n=== HachimiMT (ZH->VI): export + int8 ===")
+    export_model(ZH_HF, ZH_DIR, ("source.spm", "target.spm", "vocab.json", "config.json", "generation_config.json",
+                                 "tokenizer_config.json"), 100 * 1000 * 1000)
+    # Marian with pad 0 = decoder start (banned from the output), unk 3, eos 2 (forced at the length limit).
+    # 2 decoder layers, 8 heads of 64.
+    write_meta(ZH_DIR, {"model": "hachimi-zh-vi", "eos": 2, "pad": 0, "unk": 3, "decoderStart": 0,
+                        "badWords": [[0]], "forcedEosAtMax": True, "numLayers": 2, "numHeads": 8, "headDim": 64})
 
 
 def flores_lines(split: str, lang: str):
@@ -212,165 +217,58 @@ def flores_lines(split: str, lang: str):
     return [l.rstrip("\n") for l in cache.read_text(encoding="utf-8").splitlines()]
 
 
-def nllb_kept_ids(sp, tok) -> list:
-    """Original HF ids to keep: pieces English/Vietnamese text uses, plus single Latin characters as a fallback."""
-    from datasets import load_dataset
-    counts = set()
-    ds = load_dataset("Helsinki-NLP/opus-100", "en-vi", split="train")
-    texts = [t for r in ds["translation"] for t in (r["en"], r["vi"])]
-    texts += flores_lines("dev", "eng_Latn") + flores_lines("dev", "vie_Latn")
-    for i in range(0, len(texts), 20000):
-        batch = [unicodedata.normalize("NFKC", t.strip()) for t in texts[i:i + 20000]]
-        for ids in sp.encode(batch):
-            counts.update(ids)
-    keep = {0, 1, 2, 3} | {hf_id(i) for i in counts}
-    for i in range(sp.get_piece_size()):
-        p = sp.id_to_piece(i).replace("▁", "")
-        if p == "" or (len(p) == 1 and latin_or_vietnamese(p)):
-            keep.add(hf_id(i))
-    keep |= {tok.convert_tokens_to_ids("eng_Latn"), tok.convert_tokens_to_ids("vie_Latn")}
-    return sorted(keep)
-
-
-def export_nllb():
-    print("\n=== NLLB-600M: trim vocabulary to EN+VI, export + int8 ===")
-    import sentencepiece as spm
-    import torch
-    from huggingface_hub import snapshot_download
-    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-
-    NLLB_DIR.mkdir(parents=True, exist_ok=True)
-    snap = Path(snapshot_download(NLLB_HF, allow_patterns=["*.json", "*.model", "pytorch_model.bin"]))
-    tok = AutoTokenizer.from_pretrained(str(snap))
-    sp = spm.SentencePieceProcessor(model_file=str(snap / "sentencepiece.bpe.model"))
-    keep = nllb_kept_ids(sp, tok)
-    assert keep[:4] == [0, 1, 2, 3]
-    remap = {old: i for i, old in enumerate(keep)}
-    print(f"Keeping {len(keep)} of {len(tok)} vocabulary entries")
-
-    model = AutoModelForSeq2SeqLM.from_pretrained(str(snap), dtype=torch.float32)
-    W = model.model.shared.weight.data
-    emb = torch.nn.Embedding(len(keep), W.shape[1], padding_idx=model.config.pad_token_id)
-    emb.weight.data = W[torch.tensor(keep)].clone()
-    model.model.shared = emb
-    model.model.encoder.embed_tokens.weight = emb.weight
-    model.model.decoder.embed_tokens.weight = emb.weight
-    model.lm_head = torch.nn.Linear(W.shape[1], len(keep), bias=False)
-    model.lm_head.weight = emb.weight
-    model.config.vocab_size = len(keep)
-    gc = model.generation_config
-    gc.decoder_start_token_id, gc.eos_token_id, gc.pad_token_id, gc.bos_token_id = 2, 2, 1, 0
-    gc.forced_bos_token_id = remap[tok.convert_tokens_to_ids("vie_Latn")]
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_p = Path(tmp)
-        trimmed = tmp_p / "hf"
-        model.save_pretrained(str(trimmed))
-        del model
-        export_onnx(str(trimmed), tmp_p / "onnx")
-        quantize_and_merge(tmp_p / "onnx", NLLB_DIR)
-        for f in ("config.json", "generation_config.json"):
-            shutil.copy(trimmed / f, NLLB_DIR / f)
-    shutil.copy(snap / "sentencepiece.bpe.model", NLLB_DIR / "sentencepiece.bpe.model")
-    (NLLB_DIR / "kept_ids.txt").write_text("\n".join(map(str, keep)) + "\n", encoding="utf-8")
-    check_size("NLLB", NLLB_DIR, 520 * 1000 * 1000)
-
-    meta = {
-        "model": "nllb-600m", "eos": 2, "pad": 1, "unk": 3, "decoderStart": 2,
-        "forcedBos": remap[tok.convert_tokens_to_ids("vie_Latn")],
-        "srcLangToken": remap[tok.convert_tokens_to_ids("eng_Latn")],
-        "badWords": [], "forcedEosAtMax": False, "lengthPenalty": 1.0, "earlyStopping": True,
-        "numLayers": 12, "numHeads": 16, "headDim": 64,
-        "pastInputNames": past_input_names(NLLB_DIR / "decoder_model_merged.onnx"),
-    }
-    (NLLB_DIR / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-    print("Wrote NLLB meta.json and kept_ids.txt")
-
-
-class TrimmedNllb:
-    """Python twin of NllbTokenizer.kt with kept_ids.txt: full SentencePiece encode, then map ids; pieces outside
-    the kept vocabulary split greedily into the longest kept pieces."""
+class Models:
+    """Both int8 models through optimum, with the Hugging Face tokenizers (the Rust core's twins)."""
 
     def __init__(self):
         from transformers import AutoTokenizer
-        from huggingface_hub import snapshot_download
-        snap = Path(snapshot_download(NLLB_HF, allow_patterns=["*.json", "*.model"]))
-        self.tok = AutoTokenizer.from_pretrained(str(snap), src_lang="eng_Latn")
-        self.kept = [int(x) for x in (NLLB_DIR / "kept_ids.txt").read_text().split()]
-        self.old2new = {o: i for i, o in enumerate(self.kept)}
-        self.pieces = {self.tok.convert_ids_to_tokens(o): i for i, o in enumerate(self.kept) if 3 < o < 256000}
-        self.maxlen = max(len(p) for p in self.pieces)
-        meta = json.loads((NLLB_DIR / "meta.json").read_text())
-        self.vie, self.eng = meta["forcedBos"], meta["srcLangToken"]
+        from optimum.onnxruntime import ORTModelForSeq2SeqLM
+        self.tok = {"EN": AutoTokenizer.from_pretrained(str(EN_DIR)), "ZH": AutoTokenizer.from_pretrained(str(ZH_DIR))}
+        self.model = {d: ORTModelForSeq2SeqLM.from_pretrained(str(p), use_cache=True, use_merged=True)
+                      for d, p in (("EN", EN_DIR), ("ZH", ZH_DIR))}
 
-    def _split(self, piece):
-        out, i = [], 0
-        while i < len(piece):
-            for j in range(min(len(piece), i + self.maxlen), i, -1):
-                if piece[i:j] in self.pieces:
-                    out.append(self.pieces[piece[i:j]]); i = j; break
-            else:
-                out.append(3); i += 1
-        return out
+    def encode(self, lang, text):
+        return self.tok[lang]((EN_PREFIX if lang == "EN" else "") + text.strip())["input_ids"]
 
-    def encode(self, text):
-        ids = []
-        for o in self.tok(text)["input_ids"]:
-            ids += [self.old2new[o]] if o in self.old2new else self._split(self.tok.convert_ids_to_tokens(o))
-        return ids
+    def decode(self, lang, ids):
+        text = self.tok[lang].decode(ids, skip_special_tokens=True).strip()
+        return text[3:].strip() if lang == "EN" and text.startswith("vi:") else text
 
-    def decode(self, ids):
-        return self.tok.decode([self.kept[i] for i in ids], skip_special_tokens=True).strip()
+    def translate(self, lang, text, beams=4, max_new_tokens=128):
+        import torch
+        x = torch.tensor([self.encode(lang, text)])
+        y = self.model[lang].generate(input_ids=x, attention_mask=torch.ones_like(x), num_beams=beams,
+                                      max_new_tokens=max_new_tokens)[0].tolist()
+        return self.decode(lang, y), y
 
 
 def generate_goldens(flores_eng, flores_zh):
     print("\n=== Generating Goldens ===")
-    import torch
-    from transformers import AutoTokenizer
-    from optimum.onnxruntime import ORTModelForSeq2SeqLM
     TEST_RES_DIR.mkdir(parents=True, exist_ok=True)
     ANDR_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-
-    nllb = TrimmedNllb()
-    tok_opus = AutoTokenizer.from_pretrained(str(OPUS_DIR))
-    model_nllb = ORTModelForSeq2SeqLM.from_pretrained(str(NLLB_DIR), use_cache=True, use_merged=True)
-    model_opus = ORTModelForSeq2SeqLM.from_pretrained(str(OPUS_DIR), use_cache=True, use_merged=True)
-
+    m = Models()
     cases = [(cid, "EN", t) for cid, t in SUITE_EN] + [(cid, "ZH", t) for cid, t in SUITE_ZH] + REVIEW_FOCUS_LINES
     translations = []
     for cid, lang, text in cases:
-        if lang == "EN":
-            x = torch.tensor([nllb.encode(text)])
-            kw = dict(input_ids=x, attention_mask=torch.ones_like(x), forced_bos_token_id=nllb.vie)
-            out_final = model_nllb.generate(**kw, num_beams=4, max_new_tokens=128)
-            out_draft = model_nllb.generate(**kw, num_beams=1, max_new_tokens=64)
-            final_str, draft_str = nllb.decode(out_final[0].tolist()), nllb.decode(out_draft[0].tolist())
-        else:
-            enc = tok_opus(text, return_tensors="pt")
-            out_final = model_opus.generate(**enc, num_beams=4, max_new_tokens=128)
-            out_draft = model_opus.generate(**enc, num_beams=1, max_new_tokens=64)
-            final_str = tok_opus.decode(out_final[0], skip_special_tokens=True).strip()
-            draft_str = tok_opus.decode(out_draft[0], skip_special_tokens=True).strip()
+        final_str, final_ids = m.translate(lang, text, 4, 128)
+        draft_str, _ = m.translate(lang, text, 1, 64)
         translations.append({"id": cid, "lang": lang, "text": text, "final": final_str, "draft": draft_str,
-                             "_final_ids": out_final[0].tolist()})
+                             "_final_ids": final_ids})
         print(f"[{cid}] FINAL: {final_str} | DRAFT: {draft_str}")
 
     clean = [{k: v for k, v in t.items() if not k.startswith("_")} for t in translations]
     (ANDR_ASSETS_DIR / "translations.json").write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    corpus_en = [t for _, t in SUITE_EN] + EDGE_EN + flores_eng
-    nllb_gold = {
-        "encode": [{"text": t, "ids": nllb.encode(t)} for t in corpus_en],
-        "decode": [{"ids": t["_final_ids"], "text": t["final"]} for t in translations if t["lang"] == "EN"],
-    }
-    (TEST_RES_DIR / "tokenizer-nllb-600m.json").write_text(json.dumps(nllb_gold, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    corpus_zh = [t for _, t in SUITE_ZH] + EDGE_ZH + flores_zh
-    opus_gold = {
-        "encode": [{"text": t, "ids": tok_opus(t)["input_ids"]} for t in corpus_zh],
-        "decode": [{"ids": t["_final_ids"], "text": t["final"]} for t in translations if t["lang"] == "ZH"],
-    }
-    (TEST_RES_DIR / "tokenizer-opus-zh-vi.json").write_text(json.dumps(opus_gold, indent=2, ensure_ascii=False), encoding="utf-8")
+    # Blank input is answered before tokenizing (TextEngine), so it is not a tokenizer case.
+    for lang, name, corpus in (("EN", "envit5", [t for _, t in SUITE_EN] + EDGE_EN + flores_eng),
+                               ("ZH", "hachimi-zh-vi", [t for _, t in SUITE_ZH] + EDGE_ZH + flores_zh)):
+        gold = {
+            "encode": [{"text": t, "ids": m.encode(lang, t)} for t in corpus if t.strip()],
+            "decode": [{"ids": t["_final_ids"], "text": t["final"]} for t in translations if t["lang"] == lang],
+        }
+        (TEST_RES_DIR / f"tokenizer-{name}.json").write_text(json.dumps(gold, indent=2, ensure_ascii=False), encoding="utf-8")
+    for old in ("tokenizer-nllb-600m.json", "tokenizer-opus-zh-vi.json"):
+        (TEST_RES_DIR / old).unlink(missing_ok=True)
     print("Wrote translations.json and tokenizer goldens")
 
 
@@ -378,36 +276,23 @@ def quality_check(n=200):
     """chrF++ against the FLORES-200 devtest references; fails below the floors measured for this recipe."""
     print(f"\n=== Quality check: FLORES-200 devtest, first {n} lines, beam 4 ===")
     import sacrebleu
-    import torch
-    from transformers import AutoTokenizer
-    from optimum.onnxruntime import ORTModelForSeq2SeqLM
     ref = flores_lines("devtest", "vie_Latn")[:n]
-
-    nllb = TrimmedNllb()
-    m = ORTModelForSeq2SeqLM.from_pretrained(str(NLLB_DIR), use_cache=True, use_merged=True)
-    hyp = []
-    for t in flores_lines("devtest", "eng_Latn")[:n]:
-        x = torch.tensor([nllb.encode(t)])
-        y = m.generate(input_ids=x, attention_mask=torch.ones_like(x), forced_bos_token_id=nllb.vie, num_beams=4, max_new_tokens=128)
-        hyp.append(nllb.decode(y[0].tolist()))
-    en = sacrebleu.corpus_chrf(hyp, [ref], word_order=2).score
-
-    tok = AutoTokenizer.from_pretrained(str(OPUS_DIR))
-    m = ORTModelForSeq2SeqLM.from_pretrained(str(OPUS_DIR), use_cache=True, use_merged=True)
-    hyp = []
-    for t in flores_lines("devtest", "zho_Hans")[:n]:
-        y = m.generate(**tok(t, return_tensors="pt"), num_beams=4, max_new_tokens=128)
-        hyp.append(tok.decode(y[0], skip_special_tokens=True).strip())
-    zh = sacrebleu.corpus_chrf(hyp, [ref], word_order=2).score
-    print(f"chrF++ EN->VI (NLLB): {en:.2f}   ZH->VI (OPUS): {zh:.2f}")
-    if en < NLLB_CHRF_FLOOR or zh < OPUS_CHRF_FLOOR:
-        raise ValueError(f"Quality below floor (NLLB >= {NLLB_CHRF_FLOOR}, OPUS >= {OPUS_CHRF_FLOOR})")
+    m = Models()
+    scores = {}
+    for lang, flores in (("EN", "eng_Latn"), ("ZH", "zho_Hans")):
+        hyp = [m.translate(lang, t)[0] for t in flores_lines("devtest", flores)[:n]]
+        scores[lang] = sacrebleu.corpus_chrf(hyp, [ref], word_order=2).score
+    print(f"chrF++ EN->VI (envit5): {scores['EN']:.2f}   ZH->VI (Hachimi): {scores['ZH']:.2f}")
+    if scores["EN"] < EN_CHRF_FLOOR or scores["ZH"] < ZH_CHRF_FLOOR:
+        raise ValueError(f"Quality below floor (envit5 >= {EN_CHRF_FLOOR}, Hachimi >= {ZH_CHRF_FLOOR})")
     print("Quality check PASSED")
 
 
 def main():
-    export_opus()
-    export_nllb()
+    # --goldens-only: models already exported into build/models/nmt; regenerate goldens and re-check quality.
+    if "--goldens-only" not in sys.argv:
+        export_zh()
+        export_en()
     generate_goldens(flores_lines("dev", "eng_Latn")[:300], flores_lines("dev", "zho_Hans")[:300])
     quality_check()
     print("\n=== Model export and golden generation complete! ===")

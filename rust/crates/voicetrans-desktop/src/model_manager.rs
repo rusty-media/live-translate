@@ -546,8 +546,8 @@ mod tests {
         let cfg: ModelsConfig = serde_json::from_str(MODELS_JSON_DEFAULT).unwrap();
         assert!(!cfg.nmt.is_empty());
         let dests: Vec<&str> = cfg.nmt.iter().map(|f| f.dest.as_str()).collect();
-        assert!(dests.contains(&"nmt/opus-zh-vi/encoder_model.onnx"));
-        assert!(dests.contains(&"nmt/nllb-600m/decoder_model_merged.onnx"));
+        assert!(dests.contains(&"nmt/hachimi-zh-vi/encoder_model.onnx"));
+        assert!(dests.contains(&"nmt/envit5/decoder_model_merged.onnx"));
         assert!(cfg.nmt.iter().all(|f| f.size > 0 && f.sha256.len() == 64));
     }
 
@@ -555,8 +555,9 @@ mod tests {
     fn missing_components_include_nmt_files() {
         let dir = empty_dir("missing");
         let missing = check_missing_components(&dir);
-        assert!(missing.iter().any(|m| m == "nmt/opus-zh-vi/meta.json"));
-        assert!(missing.iter().any(|m| m == "nmt/nllb-600m/sentencepiece.bpe.model"));
+        assert!(missing.iter().any(|m| m == "nmt/hachimi-zh-vi/meta.json"));
+        assert!(missing.iter().any(|m| m == "nmt/envit5/spiece.model"));
+        assert!(missing.iter().any(|m| m == ASR_MODEL));
         assert!(missing.iter().any(|m| m == "vad/silero_vad.onnx"));
 
         for rel in nmt_dests(&dir) {

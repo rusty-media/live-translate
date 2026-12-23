@@ -43,12 +43,13 @@ class ModelCatalogTest {
         val catalog = ModelCatalog.parse(File("src/main/assets/models/models.json").readText())
         val dests = catalog.files.map { it.dest }.toSet()
         val needed = listOf(
-            "asr/encoder-epoch-99-avg-1.int8.onnx", "asr/decoder-epoch-99-avg-1.onnx", "asr/joiner-epoch-99-avg-1.int8.onnx",
-            "asr/tokens.txt", "vad/silero_vad.onnx", "tagging/model.int8.onnx", "tagging/class_labels_indices.csv",
-            "nmt/nllb-600m/meta.json", "nmt/nllb-600m/encoder_model.onnx", "nmt/nllb-600m/decoder_model_merged.onnx",
-            "nmt/nllb-600m/sentencepiece.bpe.model",
-            "nmt/opus-zh-vi/meta.json", "nmt/opus-zh-vi/encoder_model.onnx", "nmt/opus-zh-vi/decoder_model_merged.onnx",
-            "nmt/opus-zh-vi/source.spm", "nmt/opus-zh-vi/target.spm", "nmt/opus-zh-vi/vocab.json",
+            "asr-sv/model.int8.onnx", "asr-sv/tokens.txt",
+            "vad/silero_vad.onnx", "tagging/model.int8.onnx", "tagging/class_labels_indices.csv",
+            "nmt/envit5/meta.json", "nmt/envit5/encoder_model.onnx", "nmt/envit5/decoder_model_merged.onnx",
+            "nmt/envit5/spiece.model",
+            "nmt/hachimi-zh-vi/meta.json", "nmt/hachimi-zh-vi/encoder_model.onnx",
+            "nmt/hachimi-zh-vi/decoder_model_merged.onnx",
+            "nmt/hachimi-zh-vi/source.spm", "nmt/hachimi-zh-vi/target.spm", "nmt/hachimi-zh-vi/vocab.json",
         )
         assertEquals("missing from models.json", emptyList<String>(), needed.filterNot { it in dests })
         assertTrue(catalog.release.isNotBlank())

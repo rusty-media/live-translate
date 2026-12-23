@@ -1,4 +1,4 @@
-//! One language's text engine: tokenizer + seq2seq model (port of `NmtModule.RealEngine`, `loadNllb`, `loadOpus`).
+//! One language's text engine: tokenizer + seq2seq model, loaded from one model folder ([`load_engine`]).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,8 +9,8 @@ use crate::error::CoreError;
 
 use super::marian::MarianTokenizer;
 use super::meta::NmtMeta;
-use super::nllb::NllbTokenizer;
 use super::seq2seq::Seq2SeqEngine;
+use super::t5::T5Tokenizer;
 use super::tokenizer::SubwordTokenizer;
 
 /// ONNX Runtime intra-op threads per session, as on Android.
@@ -98,25 +98,8 @@ fn read_meta(dir: &Path) -> Result<NmtMeta, CoreError> {
     NmtMeta::parse(&read_text(dir, "meta.json")?)
 }
 
-/// English: NLLB-600M (`nmt/nllb-600m`), vocabulary cut to English + Vietnamese when `kept_ids.txt` is present.
-pub fn load_nllb(env: &Arc<Environment>, dir: &Path) -> Result<TextEngineImpl, CoreError> {
-    let meta = read_meta(dir)?;
-    let kept_path = dir.join("kept_ids.txt");
-    let kept = if kept_path.exists() {
-        Some(NllbTokenizer::read_kept_ids(&read_text(
-            dir,
-            "kept_ids.txt",
-        )?))
-    } else {
-        None
-    };
-    let tokenizer = NllbTokenizer::new(&read(dir, "sentencepiece.bpe.model")?, &meta, kept)?;
-    let engine = Seq2SeqEngine::load(env, dir, meta, INTRA_THREADS)?;
-    Ok(TextEngineImpl::new(Box::new(tokenizer), engine))
-}
-
-/// Chinese: OPUS-MT zh-vi (`nmt/opus-zh-vi`).
-pub fn load_opus(env: &Arc<Environment>, dir: &Path) -> Result<TextEngineImpl, CoreError> {
+/// Marian / OPUS-MT family (Chinese: HachimiMT zh-vi, `nmt/hachimi-zh-vi`).
+pub fn load_marian(env: &Arc<Environment>, dir: &Path) -> Result<TextEngineImpl, CoreError> {
     let meta = read_meta(dir)?;
     let tokenizer = MarianTokenizer::new(
         &read(dir, "source.spm")?,
@@ -126,4 +109,24 @@ pub fn load_opus(env: &Arc<Environment>, dir: &Path) -> Result<TextEngineImpl, C
     )?;
     let engine = Seq2SeqEngine::load(env, dir, meta, INTRA_THREADS)?;
     Ok(TextEngineImpl::new(Box::new(tokenizer), engine))
+}
+
+/// T5 (VietAI envit5-translation): `spiece.model`, input prefixed with `en: `.
+pub fn load_t5(env: &Arc<Environment>, dir: &Path) -> Result<TextEngineImpl, CoreError> {
+    let meta = read_meta(dir)?;
+    let tokenizer = T5Tokenizer::new(&read(dir, "spiece.model")?, &meta)?;
+    let engine = Seq2SeqEngine::load(env, dir, meta, INTRA_THREADS)?;
+    Ok(TextEngineImpl::new(Box::new(tokenizer), engine))
+}
+
+/// Loads whichever model family `dir` holds, recognised by its tokenizer file: `spiece.model` (T5) or
+/// `source.spm` (Marian / OPUS-MT). Swapping a language's model is then a catalog change only.
+pub fn load_engine(env: &Arc<Environment>, dir: &Path) -> Result<TextEngineImpl, CoreError> {
+    if dir.join("spiece.model").is_file() {
+        load_t5(env, dir)
+    } else if dir.join("source.spm").is_file() {
+        load_marian(env, dir)
+    } else {
+        Err(CoreError::ModelFiles(format!("{}: no tokenizer file (spiece.model or source.spm)", dir.display())))
+    }
 }

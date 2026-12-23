@@ -1,6 +1,6 @@
 //! Lazy per-language translator (port of `NmtTranslator.kt`).
 //!
-//! One engine per source language (NLLB for English, OPUS-MT for Chinese), each created on first use and
+//! One engine per source language (envit5 for English, HachimiMT for Chinese), each created on first use and
 //! released after `idle_unload` without use, on [`NmtTranslator::retain_only`] for the other language, on
 //! [`NmtTranslator::trim_memory`] or on [`NmtTranslator::close`]. Nothing loads at creation: both engines
 //! together take ~1.75 GB, more than a phone keeps alive.
@@ -32,7 +32,7 @@ use ort::environment::Environment;
 use crate::error::CoreError;
 use crate::translate::SourceLang;
 
-use super::engine::{load_nllb, load_opus, TextEngine, TranslateMode};
+use super::engine::{load_engine, TextEngine, TranslateMode};
 
 /// How long an engine stays loaded after its last use, as on Android.
 pub const DEFAULT_IDLE_UNLOAD: Duration = Duration::from_secs(120);
@@ -386,13 +386,17 @@ fn run_timer(timer: &Timer, me: &Weak<NmtTranslator>) {
     }
 }
 
-/// The production loader: English → NLLB (`nmt/nllb-600m`), Chinese → OPUS-MT (`nmt/opus-zh-vi`), both under
-/// `models_dir`.
+/// English → Vietnamese model folder (VietAI envit5-translation, T5, int8), relative to the models folder.
+pub const EN_MODEL_DIR: &str = "nmt/envit5";
+/// Chinese → Vietnamese model folder (HachimiMT zh-vi, Marian, int8), relative to the models folder.
+pub const ZH_MODEL_DIR: &str = "nmt/hachimi-zh-vi";
+
+/// The production loader: English → [`EN_MODEL_DIR`], Chinese → [`ZH_MODEL_DIR`], both under `models_dir`.
 pub fn onnx_loader(env: Arc<Environment>, models_dir: PathBuf) -> EngineLoader {
     Arc::new(move |lang| -> Result<Box<dyn TextEngine>, CoreError> {
         Ok(match lang {
-            SourceLang::En => Box::new(load_nllb(&env, &models_dir.join("nmt/nllb-600m"))?),
-            SourceLang::Zh => Box::new(load_opus(&env, &models_dir.join("nmt/opus-zh-vi"))?),
+            SourceLang::En => Box::new(load_engine(&env, &models_dir.join(EN_MODEL_DIR))?),
+            SourceLang::Zh => Box::new(load_engine(&env, &models_dir.join(ZH_MODEL_DIR))?),
         })
     })
 }

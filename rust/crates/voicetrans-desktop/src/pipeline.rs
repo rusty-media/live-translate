@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn worker_reports_a_failed_model_load() {
         let loader: EngineLoader =
-            Arc::new(|_| Err(CoreError::ModelFiles("nmt/opus-zh-vi/meta.json: missing".into())));
+            Arc::new(|_| Err(CoreError::ModelFiles("nmt/hachimi-zh-vi/meta.json: missing".into())));
         let translator = NmtTranslator::new(loader, Duration::from_secs(60), None);
         let (req_tx, req_rx) = std_mpsc::channel();
         let (ev_tx, ev_rx) = std_mpsc::channel();
