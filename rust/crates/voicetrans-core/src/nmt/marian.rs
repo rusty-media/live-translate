@@ -45,6 +45,8 @@ impl SubwordTokenizer for MarianTokenizer {
                 None if self.src_sp.byte_fallback => {
                     out.extend(p.bytes().map(|b| self.vocab.get(&byte_piece(b)).copied().unwrap_or(unk_id)))
                 }
+                // SentencePiece fuses a run of unknown characters into one <unk>.
+                None if out.last() == Some(&unk_id) => {}
                 None => out.push(unk_id),
             }
         }

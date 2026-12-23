@@ -40,6 +40,8 @@ impl SubwordTokenizer for T5Tokenizer {
                 None if self.sp.byte_fallback => {
                     out.extend(p.bytes().map(|b| id_of(&byte_piece(b)).unwrap_or(self.unk)))
                 }
+                // SentencePiece fuses a run of unknown characters into one <unk>.
+                None if out.last() == Some(&self.unk) => {}
                 None => out.push(self.unk),
             }
         }

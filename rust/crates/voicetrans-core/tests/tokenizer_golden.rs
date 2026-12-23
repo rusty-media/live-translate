@@ -90,3 +90,13 @@ fn t5_adds_the_en_prefix_and_strips_the_vi_prefix() {
     let out = t.encode("vi: Xin chào");
     assert_eq!(t.decode(&out[2..]), "Xin chào");
 }
+
+#[test]
+fn t5_fuses_unknown_characters_into_one_unk() {
+    let tok = t5();
+    // Reference: HF tokenizer.json gives ... '▁the', '▁', '<unk>', '▁now', '</s>'
+    assert_eq!(
+        tok.encode("let's go to the 公司 now"),
+        vec![1055, 49804, 2473, 49820, 49775, 841, 84, 50, 49765, 2, 1456, 1]
+    );
+}
