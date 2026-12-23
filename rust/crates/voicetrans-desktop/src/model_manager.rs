@@ -152,6 +152,10 @@ pub fn resolve_sherpa_c_api_path(models_dir: &Path) -> PathBuf {
     models_dir.join(sherpa_c_api_filename())
 }
 
+/// SenseVoice files (catalog `files` group), relative to the models folder.
+pub const ASR_MODEL: &str = "asr-sv/model.int8.onnx";
+pub const ASR_TOKENS: &str = "asr-sv/tokens.txt";
+
 pub fn check_missing_components(models_dir: &Path) -> Vec<String> {
     let mut missing = Vec::new();
     let ort_path = resolve_ort_lib_path(models_dir);
@@ -164,10 +168,8 @@ pub fn check_missing_components(models_dir: &Path) -> Vec<String> {
     }
     let required = [
         "vad/silero_vad.onnx",
-        "asr/tokens.txt",
-        "asr/encoder-epoch-99-avg-1.int8.onnx",
-        "asr/decoder-epoch-99-avg-1.onnx",
-        "asr/joiner-epoch-99-avg-1.int8.onnx",
+        ASR_MODEL,
+        ASR_TOKENS,
     ];
     for rel in required {
         if !models_dir.join(rel).exists() {

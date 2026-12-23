@@ -7,3 +7,4 @@ pub mod error;
 pub mod runtime;
 pub mod nmt;
 pub mod chrf;
+pub mod segmenter;
