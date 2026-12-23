@@ -168,32 +168,46 @@ impl SentencePieceModel {
         }
     }
 
-    /// BPE: starting from single characters, repeatedly merges the adjacent pair whose merged piece scores highest.
+    /// BPE: starting from single characters, repeatedly merges the adjacent pair whose merged piece scores highest
+    /// (the leftmost of equals). A merge changes only the two pairs next to it, so only those are looked up again.
     pub fn bpe_pieces(&self, normalized: &str) -> Vec<String> {
-        let mut symbols: Vec<String> = normalized.chars().map(String::from).collect();
-        while symbols.len() >= 2 {
-            let mut best: Option<(usize, f32, String)> = None;
-            for i in 0..symbols.len() - 1 {
-                let pair = format!("{}{}", symbols[i], symbols[i + 1]);
-                if let Some(&idx) = self.piece_to_index.get(&pair) {
-                    let score = self.scores[idx];
-                    if best.as_ref().map_or(score > f32::NEG_INFINITY, |b| score > b.1) {
-                        best = Some((i, score, pair));
-                    }
+        // Symbol `i` is `normalized[bounds[i]..bounds[i + 1]]`; `pairs[i]` scores merging symbols `i` and `i + 1`.
+        let mut bounds = char_bounds(normalized);
+        let pair_score = |bounds: &[usize], i: usize| -> f32 {
+            self.piece_to_index
+                .get(&normalized[bounds[i]..bounds[i + 2]])
+                .map_or(f32::NEG_INFINITY, |&idx| self.scores[idx])
+        };
+        let mut pairs: Vec<f32> =
+            (0..bounds.len().saturating_sub(2)).map(|i| pair_score(&bounds, i)).collect();
+        loop {
+            let mut best = (0, f32::NEG_INFINITY);
+            for (i, &score) in pairs.iter().enumerate() {
+                if score > best.1 {
+                    best = (i, score);
                 }
             }
-            let Some((i, _, merged)) = best else { break };
-            symbols[i] = merged;
-            symbols.remove(i + 1);
+            let (i, score) = best;
+            if score == f32::NEG_INFINITY {
+                break;
+            }
+            bounds.remove(i + 1);
+            pairs.remove(i);
+            if i < pairs.len() {
+                pairs[i] = pair_score(&bounds, i);
+            }
+            if i > 0 {
+                pairs[i - 1] = pair_score(&bounds, i - 1);
+            }
         }
-        symbols
+        bounds.windows(2).map(|w| normalized[w[0]..w[1]].to_string()).collect()
     }
 
     /// Viterbi segmentation of already-normalized text (see `tokenizer::normalize`) into the unigram model's pieces
     /// (highest total score). A character no piece covers becomes a one-char piece the caller maps to `unk`.
     pub fn unigram_pieces(&self, normalized: &str) -> Vec<String> {
-        let chars: Vec<char> = normalized.chars().collect();
-        let n = chars.len();
+        let bounds = char_bounds(normalized);
+        let n = bounds.len() - 1;
         let mut dp = vec![f32::NEG_INFINITY; n + 1];
         let mut best_prev = vec![usize::MAX; n + 1];
         dp[0] = 0.0;
@@ -202,11 +216,8 @@ impl SentencePieceModel {
             if dp[i] == f32::NEG_INFINITY {
                 continue;
             }
-            let max_end = n.min(i + MAX_PIECE_CHARS);
-            let mut sub = String::new();
-            for end in (i + 1)..=max_end {
-                sub.push(chars[end - 1]);
-                if let Some(&idx) = self.piece_to_index.get(&sub) {
+            for end in (i + 1)..=n.min(i + MAX_PIECE_CHARS) {
+                if let Some(&idx) = self.piece_to_index.get(&normalized[bounds[i]..bounds[end]]) {
                     let score = dp[i] + self.scores[idx];
                     if score > dp[end] {
                         dp[end] = score;
@@ -225,10 +236,82 @@ impl SentencePieceModel {
         let mut cur = n;
         while cur > 0 {
             let prev = best_prev[cur];
-            pieces.push(chars[prev..cur].iter().collect::<String>());
+            pieces.push(normalized[bounds[prev]..bounds[cur]].to_string());
             cur = prev;
         }
         pieces.reverse();
         pieces
+    }
+}
+
+/// Byte offset of every char of `s`, then `s.len()`.
+fn char_bounds(s: &str) -> Vec<usize> {
+    s.char_indices().map(|(i, _)| i).chain([s.len()]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(pieces: &[(&str, f32)], is_bpe: bool) -> SentencePieceModel {
+        SentencePieceModel {
+            pieces: pieces.iter().map(|p| p.0.to_string()).collect(),
+            scores: pieces.iter().map(|p| p.1).collect(),
+            piece_to_index: pieces.iter().enumerate().map(|(i, p)| (p.0.to_string(), i)).collect(),
+            is_bpe,
+            byte_fallback: false,
+        }
+    }
+
+    /// The textbook algorithm: looks every pair up again after every merge.
+    fn naive_bpe(m: &SentencePieceModel, text: &str) -> Vec<String> {
+        let mut symbols: Vec<String> = text.chars().map(String::from).collect();
+        loop {
+            let mut best: Option<(usize, f32)> = None;
+            for i in 0..symbols.len().saturating_sub(1) {
+                if let Some(&idx) = m.piece_to_index.get(&format!("{}{}", symbols[i], symbols[i + 1])) {
+                    if best.is_none_or(|b| m.scores[idx] > b.1) {
+                        best = Some((i, m.scores[idx]));
+                    }
+                }
+            }
+            let Some((i, _)) = best else { return symbols };
+            let right = symbols.remove(i + 1);
+            symbols[i].push_str(&right);
+        }
+    }
+
+    #[test]
+    fn bpe_matches_the_naive_algorithm() {
+        // Multi-byte chars, equal scores and pieces reachable in several ways.
+        let m = model(
+            &[
+                ("aa", -1.0), ("ab", -1.0), ("ba", -2.0), ("aab", -0.5), ("ại", -1.5), ("aại", -0.2),
+                ("bb", -3.0), ("abab", -2.5), ("ab大", -1.0), ("大大", -0.1), ("b大", -4.0),
+            ],
+            true,
+        );
+        let alphabet = ['a', 'b', 'ạ', 'i', '大', '😀'];
+        let mut seed = 7u32;
+        for len in 0..60 {
+            for _ in 0..20 {
+                let text: String = (0..len)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        alphabet[(seed >> 16) as usize % alphabet.len()]
+                    })
+                    .collect();
+                assert_eq!(m.bpe_pieces(&text), naive_bpe(&m, &text), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn unigram_takes_the_best_total_and_keeps_unknown_chars() {
+        let m = model(&[("a", -3.0), ("大", -3.0), ("a大", -4.0), ("大人", -1.0)], false);
+        assert_eq!(m.unigram_pieces("a大"), ["a大"]);
+        assert_eq!(m.unigram_pieces("a大人"), ["a", "大人"]);
+        assert_eq!(m.unigram_pieces("a😀大"), ["a", "😀", "大"]);
+        assert!(m.unigram_pieces("").is_empty());
     }
 }

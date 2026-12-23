@@ -99,10 +99,9 @@ impl Segmenter {
         self.position += frame.len() as u64;
         if !self.in_speech {
             if !is_speech {
-                self.ring.extend(frame.iter().copied());
-                while self.ring.len() > self.cfg.pre_roll {
-                    self.ring.pop_front();
-                }
+                self.ring.extend(frame);
+                let excess = self.ring.len().saturating_sub(self.cfg.pre_roll);
+                self.ring.drain(..excess);
                 return None;
             }
             self.in_speech = true;
@@ -165,14 +164,13 @@ impl Segmenter {
     /// Ends the segment after a pause; its trailing audio becomes the next pre-roll.
     fn close(&mut self) -> Option<SegmentEvent> {
         let tail_from = self.segment.len().saturating_sub(self.cfg.pre_roll);
-        let tail: Vec<f32> = self.segment[tail_from..].to_vec();
+        self.ring.clear();
+        self.ring.extend(&self.segment[tail_from..]);
         let cut = self.silence_run.saturating_sub(self.cfg.keep_trailing_silence);
         let keep = self.segment.len().saturating_sub(cut);
         self.segment.truncate(keep);
         let event = self.take_final();
         self.in_speech = false;
-        self.ring.clear();
-        self.ring.extend(tail);
         event
     }
 
@@ -276,6 +274,32 @@ mod tests {
         ev.extend(feed(&mut s, false, 20));
         assert!(finals(&ev).is_empty(), "{ev:?}");
         assert!(!s.in_speech());
+    }
+
+    #[test]
+    fn pre_roll_is_the_newest_audio_for_any_frame_size() {
+        let cfg = SegmenterConfig { pre_roll: 10, min_silence: 8, min_speech: 1, ..Default::default() };
+        for frame in [1usize, 3, 7, 10, 25] {
+            let mut s = Segmenter::new(cfg);
+            let mut n = 0u32;
+            let mut next = |len: usize| -> Vec<f32> {
+                (0..len).map(|_| { n += 1; n as f32 }).collect()
+            };
+            for _ in 0..30 {
+                assert!(s.push(&next(frame), false).is_none());
+            }
+            s.push(&next(frame), true);
+            let Some(SegmentEvent::Final { samples, start, end }) = s.flush() else { panic!("no final") };
+            // Sample `k` of the stream has the value `k + 1`: the segment is one unbroken run of it.
+            assert_eq!(samples.len(), 10 + frame);
+            assert!(samples.iter().enumerate().all(|(i, &v)| v == (start as usize + i + 1) as f32));
+            assert_eq!(end, (31 * frame) as u64);
+
+            // The end of a closed segment is the pre-roll of the next one.
+            s.push(&next(frame), true);
+            let Some(SegmentEvent::Final { start: again, .. }) = s.flush() else { panic!("no final") };
+            assert_eq!(again, end - 10);
+        }
     }
 
     #[test]

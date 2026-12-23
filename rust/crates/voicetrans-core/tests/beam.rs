@@ -244,3 +244,170 @@ fn scorer_row_count_mismatch_is_an_error() {
         Err(CoreError::Inference(_))
     ));
 }
+
+/// The search as first ported: full log-softmax per row, every candidate's token list built, full sort. The
+/// optimized search must return the same tokens.
+fn reference_search(
+    score: &dyn Fn(&[i64]) -> Vec<f32>,
+    meta: &NmtMeta,
+    beams: usize,
+    max_new_tokens: usize,
+) -> Vec<i64> {
+    let log_softmax = |logits: Vec<f32>| -> Vec<f32> {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f64 = logits.iter().map(|&v| f64::from(v - max).exp()).sum();
+        let norm = (f64::from(max) + sum.ln()) as f32;
+        logits.iter().map(|&v| v - norm).collect()
+    };
+    let mut active = vec![(vec![meta.decoder_start], 0f32, 0f32)];
+    let mut finished: Vec<(Vec<i64>, f32, f32)> = Vec::new();
+    for step in 1..=max_new_tokens {
+        let mut candidates = Vec::new();
+        for (tokens, sum, _) in &active {
+            let mut lp = log_softmax(score(tokens));
+            for bw in &meta.bad_words {
+                lp[bw[0] as usize] = f32::NEG_INFINITY;
+            }
+            if step == max_new_tokens && meta.forced_eos_at_max {
+                lp.fill(f32::NEG_INFINITY);
+                lp[meta.eos as usize] = 0.0;
+            }
+            let mut order: Vec<usize> = (0..lp.len())
+                .filter(|&i| lp[i] != f32::NEG_INFINITY)
+                .collect();
+            order.sort_by(|a, b| lp[*b].total_cmp(&lp[*a]).then(a.cmp(b)));
+            for &t in order.iter().take(2 * beams) {
+                let mut next = tokens.clone();
+                next.push(t as i64);
+                let sum = sum + lp[t];
+                let penalty =
+                    ((next.len() - 1) as f64).powf(f64::from(meta.length_penalty)) as f32;
+                candidates.push((next, sum, sum / penalty));
+            }
+        }
+        candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let (ended, going): (Vec<_>, Vec<_>) = candidates
+            .into_iter()
+            .partition(|c| c.0.last() == Some(&meta.eos));
+        finished.extend(ended);
+        finished.sort_by(|a, b| b.2.total_cmp(&a.2));
+        finished.truncate(beams);
+        active = going.into_iter().take(beams).collect();
+        if active.is_empty() || (finished.len() >= beams && finished[beams - 1].2 >= active[0].2) {
+            break;
+        }
+    }
+    let best = finished.first().or(active.first());
+    best.map(|h| h.0[1..].to_vec()).unwrap_or_default()
+}
+
+/// Deterministic pseudo-random logits that depend on the whole prefix.
+fn noise_logits(seed: u64, tokens: &[i64], vocab: usize) -> Vec<f32> {
+    let mut h = tokens.iter().fold(seed ^ 0x9E37_79B9_7F4A_7C15, |h, &t| {
+        (h ^ t as u64).wrapping_mul(0x0100_0000_01B3).rotate_left(17)
+    });
+    (0..vocab)
+        .map(|_| {
+            h ^= h << 13;
+            h ^= h >> 7;
+            h ^= h << 17;
+            (h % 100_000) as f32 / 10_000.0
+        })
+        .collect()
+}
+
+#[test]
+fn matches_the_reference_search() {
+    for seed in 0..200u64 {
+        let meta = Meta {
+            eos: 2,
+            decoder_start: 0,
+            bad_words: vec![vec![0]],
+            forced_eos_at_max: seed % 2 == 0,
+            length_penalty: [1.0, 0.6, 2.0][seed as usize % 3],
+            ..Default::default()
+        }
+        .build();
+        let score = |t: &[i64]| noise_logits(seed, t, 40);
+        for beams in [2, 4] {
+            assert_eq!(
+                beam_search(&mut Fake(score), &meta, beams, 12).unwrap(),
+                reference_search(&score, &meta, beams, 12),
+                "seed {seed}, {beams} beams"
+            );
+        }
+        // One beam of the reference is not greedy (it keeps a finished list), so compare with a plain argmax.
+        let mut greedy = vec![0i64];
+        while greedy.len() <= 12 && greedy.last() != Some(&2) {
+            let mut row = score(&greedy);
+            row[0] = f32::NEG_INFINITY;
+            let best = (0..row.len()).rev().max_by(|&a, &b| row[a].total_cmp(&row[b]));
+            let forced = greedy.len() == 12 && meta.forced_eos_at_max;
+            greedy.push(if forced { 2 } else { best.unwrap() as i64 });
+        }
+        assert_eq!(
+            beam_search(&mut Fake(score), &meta, 1, 12).unwrap(),
+            greedy[1..],
+            "seed {seed}, greedy"
+        );
+    }
+}
+
+#[test]
+fn search_reuses_one_logits_buffer_and_stops_at_eos() {
+    /// Records the address and capacity of the buffer it is handed on each step.
+    struct InPlace {
+        seen: Vec<(*const f32, usize)>,
+        eos_at: usize,
+    }
+    impl StepScorer for InPlace {
+        fn log_probs(&mut self, _: &[Vec<i64>]) -> Result<Vec<Vec<f32>>, CoreError> {
+            panic!("the search must use logits_into")
+        }
+        fn logits_into(
+            &mut self,
+            beam_tokens: &[Vec<i64>],
+            out: &mut Vec<f32>,
+        ) -> Result<(), CoreError> {
+            if !self.seen.is_empty() {
+                self.seen.push((out.as_ptr(), out.capacity()));
+            }
+            let best = if beam_tokens[0].len() == self.eos_at { 2 } else { 3 };
+            out.clear();
+            for _ in beam_tokens {
+                out.extend((0..5).map(|i| if i == best { 9.0 } else { 0.0 }));
+            }
+            if self.seen.is_empty() {
+                self.seen.push((out.as_ptr(), out.capacity()));
+            }
+            Ok(())
+        }
+    }
+    let meta = Meta {
+        decoder_start: 0,
+        ..Default::default()
+    }
+    .build();
+    let mut scorer = InPlace {
+        seen: Vec::new(),
+        eos_at: 6,
+    };
+    let out = beam_search(&mut scorer, &meta, 1, 64).unwrap();
+    assert_eq!(out, vec![3, 3, 3, 3, 3, 2]);
+    assert_eq!(scorer.seen.len(), 6, "one decoder run per token, none after eos");
+    assert!(scorer.seen.iter().all(|s| *s == scorer.seen[0]), "{:?}", scorer.seen);
+}
+
+#[test]
+fn rows_of_different_lengths_are_an_error() {
+    let meta = Meta::default().build();
+    let mut call = 0;
+    let mut scorer = Fake(|_: &[i64]| {
+        call += 1;
+        vec![0.0; 4 + call % 2]
+    });
+    assert!(matches!(
+        beam_search(&mut scorer, &meta, 4, 3),
+        Err(CoreError::Inference(_))
+    ));
+}
