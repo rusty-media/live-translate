@@ -224,22 +224,22 @@ impl eframe::App for SetupWizardApp {
             ui.add_space(10.0);
             ui.checkbox(
                 &mut self.desktop_shortcut,
-                "🖥 Tạo biểu tượng ngoài màn hình nền (Desktop Shortcut)",
+                "Tạo biểu tượng ngoài màn hình nền (Desktop Shortcut)",
             );
             ui.checkbox(
                 &mut self.start_menu_shortcut,
-                "📌 Tạo biểu tượng trong Start Menu",
+                "Tạo biểu tượng trong Start Menu",
             );
             ui.checkbox(
                 &mut self.launch_after,
-                "🚀 Mở VoiceTrans VI ngay sau khi cài đặt xong",
+                "Mở VoiceTrans VI ngay sau khi cài đặt xong",
             );
 
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 if ui
                     .button(
-                        RichText::new("🚀 Cài đặt ngay")
+                        RichText::new("Cài đặt ngay")
                             .size(15.0)
                             .strong()
                             .color(Color32::from_rgb(124, 176, 255)),
@@ -261,7 +261,7 @@ impl eframe::App for SetupWizardApp {
                 ui.add_space(8.0);
                 if ui
                     .button(
-                        RichText::new("🗑 Gỡ cài đặt")
+                        RichText::new("Gỡ cài đặt")
                             .size(14.0)
                             .color(Color32::from_rgb(255, 130, 130)),
                     )

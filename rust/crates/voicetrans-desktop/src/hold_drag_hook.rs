@@ -2,13 +2,13 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use voicetrans_core::overlay::{HoldDragAction, HoldDragState, HoldDragStateMachine};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    PostThreadMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, GWL_EXSTYLE, HHOOK, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOSIZE,
+    PostThreadMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, GWL_EXSTYLE, HHOOK, LAYERED_WINDOW_ATTRIBUTES_FLAGS, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT,
-    WS_EX_TRANSPARENT,
+    WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -31,10 +31,6 @@ pub fn set_overlay_hwnd(hwnd: isize) {
     TARGET_HWND.store(hwnd, Ordering::SeqCst);
 }
 
-pub fn overlay_hwnd() -> isize {
-    TARGET_HWND.load(Ordering::SeqCst)
-}
-
 pub fn set_locked_state(locked: bool) {
     IS_LOCKED.store(locked, Ordering::SeqCst);
     IS_PRESS_ACTIVE.store(false, Ordering::SeqCst);
@@ -55,16 +51,18 @@ pub fn is_hold_dragging() -> bool {
     IS_HOLD_DRAGGING.load(Ordering::Relaxed)
 }
 
+/// Clicks pass to the window below only through a layered window, so the float sub is layered while (and only
+/// while) it is click-through. A layered window needs its attributes set once to be shown: no flags, so neither a
+/// constant alpha nor a colour key touches the per-pixel transparency egui paints with.
 unsafe fn apply_click_through(hwnd: HWND, click_through: bool) {
     let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    let transparent = WS_EX_TRANSPARENT.0 as isize;
-    let new_style = if click_through {
-        style | transparent
-    } else {
-        style & !transparent
-    };
+    let flags = (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) as isize;
+    let new_style = if click_through { style | flags } else { style & !flags };
     if new_style != style {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+        if click_through {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+        }
     }
 }
 

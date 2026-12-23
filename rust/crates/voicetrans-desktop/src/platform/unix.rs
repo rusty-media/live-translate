@@ -105,38 +105,26 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
         .collect()
 }
 
+/// Inter is bundled; the system adds Chinese (the first font found is enough).
 pub fn configure_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let candidates: &[(&str, &str, bool)] = &[
-        #[cfg(target_os = "macos")]
-        ("sfns", "/System/Library/Fonts/SFNS.ttf", true),
-        #[cfg(target_os = "macos")]
-        ("pingfang", "/System/Library/Fonts/PingFang.ttc", false),
-        #[cfg(target_os = "linux")]
-        ("noto", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", true),
-        #[cfg(target_os = "linux")]
-        ("dejavu", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", true),
-        #[cfg(target_os = "linux")]
-        ("notocjk", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", false),
+    // Path, and how far down (in font sizes) its glyphs go to sit level with Inter.
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        // First: its default face is Simplified Chinese (PingFang's is not), in a third of the memory.
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0.22),
+        ("/System/Library/Fonts/PingFang.ttc", 0.0),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 0.0),
     ];
-
-    for &(name, path, primary) in candidates {
-        if let Ok(bytes) = fs::read(path) {
-            fonts
-                .font_data
-                .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
-            if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                if primary {
-                    prop.insert(0, name.to_owned());
-                } else {
-                    let pos = prop.len().min(1);
-                    prop.insert(pos, name.to_owned());
-                }
-            }
-        }
-    }
-
-    ctx.set_fonts(fonts);
+    #[cfg(target_os = "linux")]
+    let candidates = [
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0.0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0.0),
+    ];
+    let cjk = candidates.iter().find_map(|&(path, y_offset_factor)| {
+        let tweak = egui::FontTweak { y_offset_factor, ..Default::default() };
+        Some(("cjk".to_owned(), egui::FontData::from_owned(fs::read(path).ok()?).tweak(tweak)))
+    });
+    crate::ui_theme::install_fonts(ctx, cjk.into_iter().collect());
 }
 
 /// macOS: the sound playing on the machine (browser, Teams, players) through a Core Audio process tap. Never the
@@ -217,17 +205,42 @@ pub fn start_audio_capture(
     })
 }
 
-pub fn init_float_overlay_window(ctx: &egui::Context, _title: &str, locked: bool, _opacity: f32) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(locked));
+/// Called from the float sub's own viewport, once its window exists.
+pub fn init_float_overlay_window(ctx: &egui::Context, _title: &str, locked: bool) {
+    #[cfg(target_os = "macos")]
+    super::macos_hold::disable_shadow(_title);
+    set_float_locked(ctx, locked);
 }
 
-pub fn set_float_opacity(_opacity: f32) {}
-
+/// Locked, the float sub lets clicks through. Addressed to the float sub: this is called from the main window too.
 pub fn set_float_locked(ctx: &egui::Context, locked: bool) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(locked));
+    let float_sub = crate::overlay_window::float_viewport_id();
+    ctx.send_viewport_cmd_to(float_sub, egui::ViewportCommand::MousePassthrough(locked));
+    #[cfg(target_os = "macos")]
+    {
+        let ctx = ctx.clone();
+        super::macos_hold::set_locked(locked, move |x, y| {
+            let corner = egui::pos2(x as f32, y as f32);
+            ctx.send_viewport_cmd_to(float_sub, egui::ViewportCommand::OuterPosition(corner));
+        });
+    }
+}
+
+/// Where the float sub is on screen, for the locked press-and-hold.
+pub fn set_float_rect(_rect: egui::Rect) {
+    #[cfg(target_os = "macos")]
+    super::macos_hold::set_window_rect((
+        _rect.left().round() as i32,
+        _rect.top().round() as i32,
+        _rect.right().round() as i32,
+        _rect.bottom().round() as i32,
+    ));
 }
 
 pub fn is_hold_dragging() -> bool {
+    #[cfg(target_os = "macos")]
+    return super::macos_hold::is_dragging();
+    #[cfg(not(target_os = "macos"))]
     false
 }
 

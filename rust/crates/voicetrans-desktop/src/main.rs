@@ -13,6 +13,7 @@ mod pipeline;
 mod sense_voice;
 mod platform;
 mod tray;
+mod ui_theme;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -80,18 +81,25 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| {
             platform::configure_fonts(&cc.egui_ctx);
+            ui_theme::apply_theme(&cc.egui_ctx);
+            // Dark native title bar too, whatever the system theme.
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
             overlay_window::register_egui_context(cc.egui_ctx.clone());
             let ctx_ticker = cc.egui_ctx.clone();
             let cap_ticker = is_capturing.clone();
             std::thread::spawn(move || {
-                let float_id = egui::ViewportId::from_hash_of("voicetrans_float_sub");
+                // Wakes the UI only when there is something to do: audio to drain while capturing, or the float
+                // sub's move highlight turning on or off. Everything else requests its own repaint.
+                let mut was_dragging = false;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(50));
-                    if cap_ticker.load(std::sync::atomic::Ordering::Relaxed)
-                        || platform::is_hold_dragging()
-                    {
+                    if cap_ticker.load(std::sync::atomic::Ordering::Relaxed) {
                         ctx_ticker.request_repaint();
-                        ctx_ticker.request_repaint_of(float_id);
+                    }
+                    let dragging = platform::is_hold_dragging();
+                    if dragging != was_dragging {
+                        was_dragging = dragging;
+                        ctx_ticker.request_repaint_of(overlay_window::float_viewport_id());
                     }
                 }
             });
@@ -144,21 +152,20 @@ fn run_audio_diag() {
 }
 
 /// The settings window. Its `transparent` flag also decides whether eframe's GL config has an alpha channel, and
-/// every window (the float sub too) is created with that config: on macOS/Linux it must be `true`, or the float
+/// every window (the float sub too) is created with that config: it must be `true` on every platform, or the float
 /// sub cannot be see-through and its background opacity has no effect ("Cannot create transparent window: the GL
-/// config does not support it"). The settings window still paints an opaque canvas. On Windows the float sub's
-/// opacity is the window's alpha (layered window), so the settings window stays opaque there.
+/// config does not support it"). The settings window still paints an opaque canvas.
 fn main_viewport() -> egui::ViewportBuilder {
     egui::ViewportBuilder::default()
         .with_title("VoiceTrans VI — Cài đặt & Điều khiển")
         .with_decorations(true)
-        .with_transparent(cfg!(not(target_os = "windows")))
+        .with_transparent(true)
         .with_taskbar(true)
-        .with_inner_size([580.0, 580.0])
-        .with_min_inner_size([500.0, 460.0])
+        .with_inner_size([600.0, 640.0])
+        .with_min_inner_size([520.0, 480.0])
 }
 
-#[cfg(all(test, not(target_os = "windows")))]
+#[cfg(test)]
 mod tests {
     #[test]
     fn gl_config_supports_a_see_through_float_sub() {
