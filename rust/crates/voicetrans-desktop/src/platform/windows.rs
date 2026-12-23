@@ -4,15 +4,14 @@ use tokio::sync::mpsc;
 use voicetrans_core::overlay::MonitorInfo;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, COLORREF, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowLongPtrW, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, LWA_ALPHA, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    FindWindowW, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    ShowWindowAsync, GWL_EXSTYLE, SW_HIDE, SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -80,42 +79,18 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     monitors::enumerate_monitors()
 }
 
+/// Inter is bundled; Windows adds Chinese and symbols.
 pub fn configure_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
     let fonts_dir = std::path::Path::new(&windir).join("Fonts");
-
-    let candidates: &[(&str, &str, bool)] = &[
-        ("segoeui", "segoeui.ttf", true),
-        ("msyh", "msyh.ttc", false),
-        ("seguisym", "seguisym.ttf", false),
-    ];
-
-    for &(name, filename, primary) in candidates {
-        let path = fonts_dir.join(filename);
-        if let Ok(bytes) = std::fs::read(&path) {
-            fonts
-                .font_data
-                .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
-            if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                if primary {
-                    prop.insert(0, name.to_owned());
-                } else {
-                    let pos = prop.len().min(1);
-                    prop.insert(pos, name.to_owned());
-                }
-            }
-            if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                if primary {
-                    mono.insert(0, name.to_owned());
-                } else {
-                    mono.push(name.to_owned());
-                }
-            }
-        }
-    }
-
-    ctx.set_fonts(fonts);
+    let fallbacks = ["msyh.ttc", "seguisym.ttf"]
+        .into_iter()
+        .filter_map(|file| {
+            let bytes = std::fs::read(fonts_dir.join(file)).ok()?;
+            Some((file.to_owned(), egui::FontData::from_owned(bytes)))
+        })
+        .collect();
+    crate::ui_theme::install_fonts(ctx, fallbacks);
 }
 
 pub fn start_audio_capture(
@@ -130,31 +105,19 @@ pub fn take_capture_error() -> Option<String> {
     None
 }
 
-pub fn init_float_overlay_window(_ctx: &egui::Context, title: &str, locked: bool, opacity: f32) {
+/// The float sub's background is painted by egui into a per-pixel transparent window, as on macOS. Never give the
+/// window a constant alpha (`SetLayeredWindowAttributes` with `LWA_ALPHA`): that fades the subtitle text too.
+pub fn init_float_overlay_window(_ctx: &egui::Context, title: &str, locked: bool) {
     unsafe {
         let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
         if let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) {
             if !hwnd.is_invalid() {
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let extra = (WS_EX_NOACTIVATE.0
-                    | WS_EX_TOOLWINDOW.0
-                    | WS_EX_TOPMOST.0
-                    | WS_EX_LAYERED.0) as isize;
+                let extra = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | extra);
                 hold_drag_hook::set_overlay_hwnd(hwnd.0 as isize);
                 hold_drag_hook::set_locked_state(locked);
-                set_float_opacity(opacity);
             }
-        }
-    }
-}
-
-pub fn set_float_opacity(opacity: f32) {
-    let raw = hold_drag_hook::overlay_hwnd();
-    if raw != 0 {
-        let alpha = (opacity.clamp(0.10, 1.0) * 255.0).round() as u8;
-        unsafe {
-            let _ = SetLayeredWindowAttributes(HWND(raw as *mut _), COLORREF(0), alpha, LWA_ALPHA);
         }
     }
 }

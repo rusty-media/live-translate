@@ -1,4 +1,4 @@
-use egui::{Color32, FontId, RichText, Rounding, Stroke, ViewportBuilder, ViewportId};
+use egui::{Color32, RichText, Rounding, Stroke, ViewportBuilder, ViewportId};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -8,11 +8,15 @@ use voicetrans_core::overlay::{
 use voicetrans_core::session::UtteranceKind;
 use voicetrans_core::translate::{SourceLang, SourceMode};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, BG_OPACITY_MAX, BG_OPACITY_MIN};
 use crate::model_manager::{self, EngineState};
 use crate::pipeline::{self, PipelineEvent};
 use crate::platform;
 use crate::tray::{AppTray, TrayAction};
+use crate::ui_theme::{
+    self, regular, semibold, ButtonKind, ACCENT, ACCENT_SOFT, BG_CANVAS, STATUS_GREEN, TEXT_DANGER, TEXT_PRIMARY,
+    TEXT_SECONDARY,
+};
 
 static OPEN_SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EGUI_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
@@ -29,17 +33,21 @@ pub fn request_open_settings() {
     }
 }
 
-// SaaS dark theme tokens
-const BG_CANVAS: Color32 = Color32::from_rgb(11, 13, 18);
-const BG_CARD: Color32 = Color32::from_rgb(19, 22, 31);
-const BG_ELEVATED: Color32 = Color32::from_rgb(27, 32, 44);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(37, 42, 56);
-const ACCENT_PRIMARY: Color32 = Color32::from_rgb(1, 102, 246);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(124, 176, 255);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 244, 248);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(142, 152, 174);
-const STATUS_GREEN: Color32 = Color32::from_rgb(34, 197, 94);
-const DANGER_RED: Color32 = Color32::from_rgb(220, 38, 38);
+/// The float sub's window, shared by everything that repaints or moves it.
+pub fn float_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("voicetrans_float_sub")
+}
+
+/// Repaints both windows; callable from any thread.
+fn wake_ui() {
+    if let Some(ctx) = EGUI_CTX.get() {
+        ctx.request_repaint();
+        ctx.request_repaint_of(float_viewport_id());
+    }
+}
+
+/// The float sub's initial size, in points. Its height then follows its text.
+const FLOAT_SUB_SIZE: (i32, i32) = (680, 130);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainTab {
@@ -171,8 +179,8 @@ impl VoiceTransApp {
         let init_pos = MonitorBounds::resolve_position(
             config.overlay_position.as_ref(),
             &monitors_list,
-            680,
-            130,
+            FLOAT_SUB_SIZE.0,
+            FLOAT_SUB_SIZE.1,
         );
         let shared = Arc::new(Mutex::new(SharedOverlayState {
             config,
@@ -203,12 +211,7 @@ impl VoiceTransApp {
             model_manager::spawn_download_missing(
                 models_dir.clone(),
                 engine_state.clone(),
-                || {
-                    if let Some(ctx) = EGUI_CTX.get() {
-                        ctx.request_repaint();
-                        ctx.request_repaint_of(ViewportId::from_hash_of("voicetrans_float_sub"));
-                    }
-                },
+                wake_ui,
             );
         }
 
@@ -226,7 +229,50 @@ impl VoiceTransApp {
             settings_visible: true,
             active_tab: MainTab::Transcript,
             export_notice: None,
-            float_viewport_id: ViewportId::from_hash_of("voicetrans_float_sub"),
+            float_viewport_id: float_viewport_id(),
+        }
+    }
+
+    /// Changes the shared state and shows it on both windows.
+    fn edit(&self, change: impl FnOnce(&mut SharedOverlayState)) {
+        if let Ok(mut st) = self.shared.lock() {
+            change(&mut st);
+        }
+        wake_ui();
+    }
+
+    /// Changes a setting and saves it.
+    fn edit_config(&self, change: impl FnOnce(&mut AppConfig)) {
+        self.edit(|st| {
+            change(&mut st.config);
+            st.config.save();
+        });
+    }
+
+    /// Applies a slider live, and writes the settings file once the drag ends rather than on every step.
+    fn apply_slider(&self, resp: &egui::Response, change: impl FnOnce(&mut AppConfig)) {
+        if resp.changed() {
+            self.edit(|st| change(&mut st.config));
+        }
+        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+            self.edit(|st| st.config.save());
+        }
+    }
+
+    fn start_download(&self) {
+        if let Ok(mut g) = self.engine_state.lock() {
+            *g = EngineState::Downloading { progress: 0.0, detail: "Đang chuẩn bị tải model…".into() };
+        }
+        model_manager::spawn_download_missing(self.models_dir.clone(), self.engine_state.clone(), wake_ui);
+    }
+
+    /// Looks at the disk again, unless a download is running.
+    fn refresh_engine_state(&self) {
+        let missing = model_manager::check_missing_components(&self.models_dir);
+        if let Ok(mut g) = self.engine_state.lock() {
+            if !matches!(*g, EngineState::Downloading { .. }) {
+                *g = if missing.is_empty() { EngineState::Ready } else { EngineState::Missing(missing) };
+            }
         }
     }
 
@@ -255,12 +301,7 @@ impl VoiceTransApp {
                 model_manager::spawn_download_missing(
                     self.models_dir.clone(),
                     self.engine_state.clone(),
-                    || {
-                        if let Some(ctx) = EGUI_CTX.get() {
-                            ctx.request_repaint();
-                            ctx.request_repaint_of(ViewportId::from_hash_of("voicetrans_float_sub"));
-                        }
-                    },
+                    wake_ui,
                 );
                 if let Ok(mut st) = self.shared.lock() {
                     st.capture_warning = Some(
@@ -305,12 +346,7 @@ impl VoiceTransApp {
                 self.is_capturing_flag.clone(),
                 pipe_rx,
                 ev_tx,
-                || {
-                    if let Some(ctx) = EGUI_CTX.get() {
-                        ctx.request_repaint();
-                        ctx.request_repaint_of(ViewportId::from_hash_of("voicetrans_float_sub"));
-                    }
-                },
+                wake_ui,
             ));
             if let Ok(mut st) = self.shared.lock() {
                 st.capture_warning = None;
@@ -338,15 +374,15 @@ impl VoiceTransApp {
     }
 
     fn load_demo_blocks(&self) {
-        if let Ok(mut st) = self.shared.lock() {
+        self.edit(|st| {
             let demo = vec![
                 SubtitleBlock {
                     id: pipeline::next_utterance_id(),
                     kind: UtteranceKind::Speech,
-                    source_text: "Welcome to VoiceTrans on Windows!".into(),
+                    source_text: "Welcome to VoiceTrans!".into(),
                     source_lang: SourceLang::En,
                     target_lang: "vi".into(),
-                    translation_text: Some("Chào mừng đến với VoiceTrans trên Windows!".into()),
+                    translation_text: Some("Chào mừng đến với VoiceTrans!".into()),
                     is_newest: false,
                     failed: false,
                 },
@@ -365,44 +401,58 @@ impl VoiceTransApp {
             ];
             st.blocks = demo.clone();
             st.history = demo;
-            st.float_visible = true;
-        }
+        });
+        self.show_float_sub();
     }
 
     fn move_to_monitor(&self, monitor_index: usize) {
-        if let Ok(mut st) = self.shared.lock() {
+        self.show_float_sub();
+        self.edit(|st| {
             st.monitors = platform::enumerate_monitors();
             let Some(target) = st.monitors.get(monitor_index).cloned() else {
                 return;
             };
-            let w = 680;
-            let h = 130;
+            let (w, h) = FLOAT_SUB_SIZE;
             let area = &target.work_area;
             let x = area.left + (area.width() - w) / 2;
             let y = area.bottom - h - 48;
-            st.float_visible = true;
             st.pending_position = Some((x, y));
             st.config.overlay_position = MonitorBounds::save_position(x, y, w, h, &st.monitors);
             st.config.save();
-        }
+        });
     }
 
     fn set_locked(&self, ctx: &egui::Context, locked: bool) {
-        if let Ok(mut st) = self.shared.lock() {
-            st.config.is_locked = locked;
-            st.config.save();
+        self.edit_config(|c| c.is_locked = locked);
+        // A hidden float sub has no window; it takes the lock when it is shown again.
+        if self.shared.lock().is_ok_and(|s| s.float_visible) {
+            platform::set_float_locked(ctx, locked);
         }
-        platform::set_float_locked(ctx, locked);
     }
 
     fn set_float_visible(&self, ctx: &egui::Context, visible: bool) {
-        let locked = if let Ok(mut st) = self.shared.lock() {
-            st.float_visible = visible;
-            st.config.is_locked
+        if visible {
+            self.show_float_sub();
         } else {
-            false
-        };
-        platform::set_float_locked(ctx, visible && locked);
+            platform::set_float_locked(ctx, false);
+            self.edit(|st| st.float_visible = false);
+        }
+    }
+
+    /// Showing the float sub creates its window anew: have it set up again, where the user left it.
+    fn show_float_sub(&self) {
+        self.edit(|st| {
+            if !st.float_visible {
+                st.float_visible = true;
+                st.hwnd_initialized = false;
+                st.pending_position = Some(MonitorBounds::resolve_position(
+                    st.config.overlay_position.as_ref(),
+                    &st.monitors,
+                    FLOAT_SUB_SIZE.0,
+                    FLOAT_SUB_SIZE.1,
+                ));
+            }
+        });
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
@@ -420,16 +470,14 @@ impl VoiceTransApp {
     }
 }
 
-/// macOS/Linux: what each window is cleared to before egui paints. Fully transparent, so the float sub (a
-/// transparent window) shows exactly its frame at the user's opacity; the main window paints an opaque panel
-/// over it anyway. (Windows keeps eframe's default: there the float sub's opacity is the window's alpha.)
-#[cfg(not(target_os = "windows"))]
+/// What each window is cleared to before egui paints. Fully transparent on every platform, so the float sub (a
+/// transparent window) shows exactly its frame at the user's opacity; the main window paints an opaque panel over
+/// it anyway.
 fn viewport_clear_color() -> [f32; 4] {
     [0.0; 4]
 }
 
 impl eframe::App for VoiceTransApp {
-    #[cfg(not(target_os = "windows"))]
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         viewport_clear_color()
     }
@@ -492,7 +540,8 @@ impl eframe::App for VoiceTransApp {
         }
 
         let capturing = self.is_capturing_flag.load(Ordering::Relaxed);
-        let mut audio_updated = false;
+        // The float sub is repainted when its text may have changed, not for every block of audio.
+        let mut subtitles_changed = false;
         if let Some(rx) = &mut self.audio_rx {
             let mut latest_rms: Option<f32> = None;
             while let Ok(samples) = rx.try_recv() {
@@ -505,7 +554,6 @@ impl eframe::App for VoiceTransApp {
                 }
             }
             if let Some(rms) = latest_rms {
-                audio_updated = true;
                 let db = if rms > 1e-6 { 20.0 * rms.log10() } else { -120.0 };
                 let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
                 if let Ok(mut st) = self.shared.lock() {
@@ -517,7 +565,7 @@ impl eframe::App for VoiceTransApp {
 
         if let Some(ev_rx) = &self.pipeline_event_rx {
             while let Ok(ev) = ev_rx.try_recv() {
-                audio_updated = true;
+                subtitles_changed = true;
                 if let Ok(mut st) = self.shared.lock() {
                     st.apply_pipeline_event(ev);
                 }
@@ -533,10 +581,10 @@ impl eframe::App for VoiceTransApp {
             if let Ok(mut st) = self.shared.lock() {
                 st.capture_warning = Some(reason);
             }
-            audio_updated = true;
+            subtitles_changed = true;
         }
 
-        if audio_updated {
+        if subtitles_changed {
             ctx.request_repaint_of(self.float_viewport_id);
         }
 
@@ -557,779 +605,411 @@ impl eframe::App for VoiceTransApp {
                 .with_transparent(true)
                 .with_always_on_top()
                 .with_taskbar(false)
-                .with_inner_size([680.0, 130.0]);
+                .with_inner_size([FLOAT_SUB_SIZE.0 as f32, FLOAT_SUB_SIZE.1 as f32]);
 
             ctx.show_viewport_deferred(self.float_viewport_id, builder, move |ctx, _class| {
                 render_float_sub_viewport(ctx, &shared_clone);
             });
         }
 
-        let hold_dragging = platform::is_hold_dragging();
-        let repaint_ms = if capturing || hold_dragging { 50 } else { 250 };
-        ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
     }
 }
 
-fn saas_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::none()
-        .fill(BG_CARD)
-        .rounding(Rounding::same(10.0))
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .inner_margin(egui::Margin::same(14.0))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            add_contents(ui);
-        });
-}
-
-fn saas_pill_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let fill = if selected { ACCENT_PRIMARY } else { BG_ELEVATED };
-    let stroke = if selected {
-        Stroke::new(1.0_f32, ACCENT_PRIMARY)
-    } else {
-        Stroke::new(1.0_f32, BORDER_SUBTLE)
-    };
-    let text_color = if selected { Color32::WHITE } else { TEXT_PRIMARY };
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.5).color(text_color))
-            .fill(fill)
-            .stroke(stroke)
-            .rounding(Rounding::same(6.0)),
-    )
-}
+/// Side margin of the main window's content.
+const WINDOW_MARGIN: f32 = 20.0;
 
 impl VoiceTransApp {
     fn render_settings_ui(&mut self, ctx: &egui::Context) {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BG_CANVAS;
-        visuals.widgets.noninteractive.bg_fill = BG_ELEVATED;
-        visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(35, 42, 58);
-        visuals.selection.bg_fill = ACCENT_PRIMARY;
-        ctx.set_visuals(visuals);
-
         let snapshot = self.shared.lock().unwrap().clone();
 
+        egui::TopBottomPanel::bottom("footer")
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(WINDOW_MARGIN, 12.0)),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| self.render_footer(ctx, ui));
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin::same(18.0)))
+            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin {
+                left: WINDOW_MARGIN,
+                right: WINDOW_MARGIN,
+                top: 16.0,
+                bottom: 0.0,
+            }))
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                // Header bar
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
+                self.render_header(ui, &snapshot);
+                ui.add_space(8.0);
+                self.render_engine_banner(ui);
+                self.render_session_bar(ui, &snapshot);
+                ui.add_space(8.0);
+
+                let transcript = match snapshot.history.len() {
+                    0 => "Cuộc trò chuyện".to_owned(),
+                    n => format!("Cuộc trò chuyện ({n})"),
+                };
+                let tabs = [MainTab::Transcript, MainTab::Settings];
+                let current = tabs.iter().position(|t| *t == self.active_tab).unwrap_or(0);
+                if let Some(i) = ui_theme::segmented(ui, "tabs", &[&transcript, "Cài đặt"], current, true) {
+                    self.active_tab = tabs[i];
+                    if self.active_tab == MainTab::Settings {
+                        self.refresh_engine_state();
+                    }
+                }
+                ui.add_space(8.0);
+
+                match self.active_tab {
+                    MainTab::Transcript => self.render_transcript_tab(ctx, ui, &snapshot),
+                    MainTab::Settings => self.render_settings_tab(ctx, ui, &snapshot),
+                }
+            });
+    }
+
+    fn render_header(&self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new("VoiceTrans VI").font(semibold(19.0)).color(TEXT_PRIMARY));
+                ui.label(
+                    RichText::new("Phụ đề và bản dịch trực tiếp, chạy offline")
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if snapshot.is_capturing {
+                    ui_theme::status_pill(ui, "Đang thu âm", STATUS_GREEN);
+                } else {
+                    ui_theme::status_pill(ui, "Sẵn sàng", TEXT_SECONDARY);
+                }
+            });
+        });
+    }
+
+    /// Shown only while engine or model files are missing, downloading or failed.
+    fn render_engine_banner(&mut self, ui: &mut egui::Ui) {
+        let state = self.engine_state.lock().map(|g| g.clone()).unwrap_or(EngineState::Checking);
+        let (message, action) = match state {
+            EngineState::Downloading { progress, detail } => {
+                ui_theme::card(ui, None, |ui| {
+                    ui.label(RichText::new(detail).size(12.5).color(TEXT_PRIMARY));
+                    ui.add(
+                        egui::ProgressBar::new(progress.clamp(0.0, 1.0))
+                            .desired_height(6.0)
+                            .rounding(Rounding::same(3.0))
+                            .fill(ACCENT),
+                    );
+                });
+                ui.add_space(8.0);
+                return;
+            }
+            EngineState::Missing(list) => {
+                (format!("Thiếu file Engine/Model: {}", list.join(", ")), "Tải model")
+            }
+            EngineState::Error(err) => (format!("Lỗi tải Engine: {err}"), "Thử lại"),
+            _ => return,
+        };
+        ui_theme::card(ui, None, |ui| {
+            ui.label(RichText::new(message).size(12.5).color(TEXT_DANGER));
+            if ui_theme::button(ui, action, ButtonKind::Secondary).clicked() {
+                self.start_download();
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    /// The main action and what the app hears, on both tabs.
+    fn render_session_bar(&mut self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+        ui_theme::card(ui, None, |ui| {
+            ui.horizontal(|ui| {
+                let (label, kind) = if snapshot.is_capturing {
+                    ("Dừng thu âm", ButtonKind::Danger)
+                } else {
+                    ("Bắt đầu thu âm", ButtonKind::Primary)
+                };
+                if ui_theme::button(ui, label, kind).clicked() {
+                    self.toggle_capture();
+                }
+                ui.add_space(6.0);
+                if snapshot.is_capturing {
+                    let db_width = 62.0;
+                    let width = (ui.available_width() - db_width - 8.0).max(40.0);
+                    ui_theme::level_meter(ui, width, snapshot.audio_level);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("VoiceTrans VI")
-                                .size(20.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new("Offline Live Subtitle & Translation")
+                            RichText::new(format!("{:.0} dBFS", snapshot.audio_db))
                                 .size(12.0)
                                 .color(TEXT_SECONDARY),
                         );
                     });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (dot_color, status_text) = if snapshot.is_capturing {
-                            (STATUS_GREEN, "Đang thu âm")
-                        } else {
-                            (TEXT_SECONDARY, "Sẵn sàng")
-                        };
-                        egui::Frame::none()
-                            .fill(BG_CARD)
-                            .rounding(Rounding::same(14.0))
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("●").size(10.0).color(dot_color));
-                                    ui.label(
-                                        RichText::new(status_text)
-                                            .size(12.0)
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                });
-                            });
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // Engine & Model Download Banner (auto-downloads missing ONNX Runtime / SenseVoice / VAD)
-                let eng = self
-                    .engine_state
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or(EngineState::Checking);
-                match eng {
-                    EngineState::Downloading { progress, detail } => {
-                        saas_card(ui, |ui| {
-                            ui.label(
-                                RichText::new(detail)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(ACCENT_SOFT),
-                            );
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::ProgressBar::new(progress.clamp(0.0, 1.0))
-                                    .show_percentage()
-                                    .fill(ACCENT_PRIMARY),
-                            );
-                        });
-                        ui.add_space(8.0);
-                    }
-                    EngineState::Missing(missing_list) => {
-                        saas_card(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Thiếu file Engine/Model: {}",
-                                        missing_list.join(", ")
-                                    ))
-                                    .size(12.5)
-                                    .color(Color32::from_rgb(252, 165, 165)),
-                                );
-                                if saas_pill_button(ui, "Tải lại Model ngay", true).clicked() {
-                                    model_manager::spawn_download_missing(
-                                        self.models_dir.clone(),
-                                        self.engine_state.clone(),
-                                        || {
-                                            if let Some(ctx) = EGUI_CTX.get() {
-                                                ctx.request_repaint();
-                                            }
-                                        },
-                                    );
-                                }
-                            });
-                        });
-                        ui.add_space(8.0);
-                    }
-                    EngineState::Error(err) => {
-                        saas_card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Lỗi tải Engine: {err}"))
-                                        .size(12.5)
-                                        .color(Color32::from_rgb(252, 165, 165)),
-                                );
-                                if saas_pill_button(ui, "Tải lại", false).clicked() {
-                                    model_manager::spawn_download_missing(
-                                        self.models_dir.clone(),
-                                        self.engine_state.clone(),
-                                        || {
-                                            if let Some(ctx) = EGUI_CTX.get() {
-                                                ctx.request_repaint();
-                                            }
-                                        },
-                                    );
-                                }
-                            });
-                        });
-                        ui.add_space(8.0);
-                    }
-                    _ => {}
-                }
-
-                // SaaS Navigation Tabs
-                ui.horizontal(|ui| {
-                    if saas_pill_button(
-                        ui,
-                        &format!("Cuộc trò chuyện ({})", snapshot.history.len()),
-                        self.active_tab == MainTab::Transcript,
-                    )
-                    .clicked()
-                    {
-                        self.active_tab = MainTab::Transcript;
-                    }
-                    if saas_pill_button(ui, "Cài đặt", self.active_tab == MainTab::Settings)
-                        .clicked()
-                    {
-                        self.active_tab = MainTab::Settings;
-                        let missing = model_manager::check_missing_components(&self.models_dir);
-                        if let Ok(mut g) = self.engine_state.lock() {
-                            if !missing.is_empty() && !matches!(*g, EngineState::Downloading { .. }) {
-                                *g = EngineState::Missing(missing);
-                            } else if missing.is_empty() && matches!(*g, EngineState::Missing(_)) {
-                                *g = EngineState::Ready;
-                            }
-                        }
-                    }
-                });
-
-                ui.add_space(10.0);
-
-                if self.active_tab == MainTab::Transcript {
-                    self.render_transcript_tab(ctx, ui, &snapshot);
-                    return;
-                }
-
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                // Card 1: Session & Capture
-                saas_card(ui, |ui| {
-                    ui.label(
-                        RichText::new("Phiên thu âm & Phụ đề")
-                            .size(13.5)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let (btn_text, btn_fill) = if snapshot.is_capturing {
-                            ("Dừng thu âm", DANGER_RED)
-                        } else {
-                            ("Bắt đầu thu âm", ACCENT_PRIMARY)
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(btn_text)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(btn_fill)
-                                .rounding(Rounding::same(6.0))
-                                .min_size(egui::vec2(130.0, 32.0)),
-                            )
-                            .clicked()
-                        {
-                            self.toggle_capture();
-                        }
-
-                        if saas_pill_button(ui, "Nạp phụ đề mẫu", false).clicked() {
-                            self.load_demo_blocks();
-                        }
-                        if saas_pill_button(ui, "Xóa phụ đề", false).clicked() {
-                            if let Ok(mut st) = self.shared.lock() {
-                                st.blocks.clear();
-                                st.history.clear();
-                                st.partial = None;
-                                st.partial_translation = None;
-                            }
-                        }
-                    });
-                    if snapshot.is_capturing {
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Mức âm thanh:")
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::ProgressBar::new(snapshot.audio_level)
-                                    .desired_width(220.0)
-                                    .fill(if snapshot.audio_level > 0.1 {
-                                        STATUS_GREEN
-                                    } else {
-                                        ACCENT_PRIMARY
-                                    }),
-                            );
-                            ui.label(
-                                RichText::new(format!("{:.0} dBFS", snapshot.audio_db))
-                                    .size(12.0)
-                                    .color(TEXT_PRIMARY),
-                            );
-                        });
-                    }
-                });
-
-                ui.add_space(10.0);
-
-                // Card 2: Floating Subtitle Settings
-                saas_card(ui, |ui| {
-                    ui.label(
-                        RichText::new("Cấu hình Float Sub (Không nút bấm)")
-                            .size(13.5)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(6.0);
-
-                    let mut show_float = snapshot.float_visible;
-                    if ui
-                        .checkbox(&mut show_float, "Hiển thị Float Sub trên màn hình")
-                        .changed()
-                    {
-                        self.set_float_visible(ctx, show_float);
-                    }
-
-                    let mut locked = snapshot.config.is_locked;
-                    if ui
-                        .checkbox(
-                            &mut locked,
-                            "Khóa click-xuyên-qua (nhấn giữ chuột >= 350 ms trên sub để di chuyển)",
-                        )
-                        .changed()
-                    {
-                        self.set_locked(ctx, locked);
-                    }
-
-                    let mut minimize_to_tray = snapshot.config.minimize_to_tray_on_close;
-                    if ui
-                        .checkbox(
-                            &mut minimize_to_tray,
-                            "Thu gọn xuống Tray khi đóng cửa sổ (tắt chế độ này để thoát hoàn toàn khi đóng)",
-                        )
-                        .changed()
-                    {
-                        if let Ok(mut st) = self.shared.lock() {
-                            st.config.minimize_to_tray_on_close = minimize_to_tray;
-                            st.config.save();
-                        }
-                    }
-
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Chế độ:").size(12.5).color(TEXT_SECONDARY));
-                        for mode in [
-                            OverlayMode::Bilingual,
-                            OverlayMode::TranslationOnly,
-                            OverlayMode::SourceOnly,
-                        ] {
-                            if saas_pill_button(ui, mode.label(), snapshot.config.mode == mode)
-                                .clicked()
-                            {
-                                if let Ok(mut st) = self.shared.lock() {
-                                    st.config.mode = mode;
-                                    st.config.save();
-                                }
-                                ctx.request_repaint_of(self.float_viewport_id);
-                            }
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Thứ tự:").size(12.5).color(TEXT_SECONDARY));
-                        if saas_pill_button(
-                            ui,
-                            "Gốc trên / Dịch dưới",
-                            snapshot.config.line_order == LineOrder::SourceTop,
-                        )
-                        .clicked()
-                        {
-                            if let Ok(mut st) = self.shared.lock() {
-                                st.config.line_order = LineOrder::SourceTop;
-                                st.config.save();
-                            }
-                            ctx.request_repaint_of(self.float_viewport_id);
-                        }
-                        if saas_pill_button(
-                            ui,
-                            "Dịch trên / Gốc dưới",
-                            snapshot.config.line_order == LineOrder::TranslationTop,
-                        )
-                        .clicked()
-                        {
-                            if let Ok(mut st) = self.shared.lock() {
-                                st.config.line_order = LineOrder::TranslationTop;
-                                st.config.save();
-                            }
-                            ctx.request_repaint_of(self.float_viewport_id);
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    let mut text_size = snapshot.config.text_size;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Cỡ chữ:").size(12.5).color(TEXT_SECONDARY));
-                        if ui
-                            .add(egui::Slider::new(&mut text_size, 14.0..=48.0).suffix(" px"))
-                            .changed()
-                        {
-                            if let Ok(mut st) = self.shared.lock() {
-                                st.config.text_size = text_size;
-                                st.config.save();
-                            }
-                            ctx.request_repaint_of(self.float_viewport_id);
-                        }
-                    });
-
-                    let mut bg_opacity = snapshot.config.bg_opacity;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Độ mờ nền:").size(12.5).color(TEXT_SECONDARY));
-                        if ui
-                            .add(egui::Slider::new(&mut bg_opacity, 0.10..=0.95))
-                            .changed()
-                        {
-                            if let Ok(mut st) = self.shared.lock() {
-                                st.config.bg_opacity = bg_opacity;
-                                st.config.save();
-                            }
-                            platform::set_float_opacity(bg_opacity);
-                            ctx.request_repaint_of(self.float_viewport_id);
-                        }
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // Card 3: Engine, Model & Languages
-                saas_card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Engine & Ngôn ngữ dịch")
-                                .size(13.5)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if saas_pill_button(ui, "Kiểm tra & Nạp lại Model", false).clicked() {
-                                let missing = model_manager::check_missing_components(&self.models_dir);
-                                if missing.is_empty() {
-                                    if let Ok(mut g) = self.engine_state.lock() {
-                                        *g = EngineState::Ready;
-                                    }
-                                } else {
-                                    if let Ok(mut g) = self.engine_state.lock() {
-                                        *g = EngineState::Downloading {
-                                            progress: 0.0,
-                                            detail: "Đang chuẩn bị tải lại model bị thiếu...".into(),
-                                        };
-                                    }
-                                    model_manager::spawn_download_missing(
-                                        self.models_dir.clone(),
-                                        self.engine_state.clone(),
-                                        || {
-                                            if let Some(ctx) = EGUI_CTX.get() {
-                                                ctx.request_repaint();
-                                            }
-                                        },
-                                    );
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    let ort_ok = model_manager::resolve_ort_lib_path(&self.models_dir).exists();
-                    let sherpa_ok = model_manager::resolve_sherpa_c_api_path(&self.models_dir).exists();
-                    let vad_ok = self.models_dir.join("vad/silero_vad.onnx").exists();
-                    let asr_ok = self.models_dir.join(model_manager::ASR_MODEL).exists()
-                        && self.models_dir.join(model_manager::ASR_TOKENS).exists();
-                    let nmt_ok = model_manager::missing_nmt_files(&self.models_dir).is_empty();
-
-                    ui.horizontal_wrapped(|ui| {
-                        for (label, ok) in [
-                            ("Sherpa Engine", sherpa_ok),
-                            ("ONNX Runtime", ort_ok),
-                            ("Silero VAD", vad_ok),
-                            ("SenseVoice ASR", asr_ok),
-                            ("Model dịch", nmt_ok),
-                        ] {
-                            let color = if ok { STATUS_GREEN } else { DANGER_RED };
-                            let state_txt = if ok { "OK" } else { "Thiếu" };
-                            ui.label(
-                                RichText::new(format!("{label}: {state_txt}"))
-                                    .size(12.0)
-                                    .color(color),
-                            );
-                        }
-                    });
-                    ui.label(
-                        RichText::new(format!("Thư mục model: {}", self.models_dir.display()))
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Ngôn ngữ nguồn:")
-                                .size(12.5)
-                                .color(TEXT_SECONDARY),
-                        );
-                        for (mode, name) in [
-                            (SourceMode::Auto, "Tự động"),
-                            (SourceMode::En, "Tiếng Anh"),
-                            (SourceMode::Zh, "Tiếng Trung"),
-                        ] {
-                            if saas_pill_button(ui, name, snapshot.config.source_mode == mode)
-                                .clicked()
-                            {
-                                self.set_source_mode(mode);
-                            }
-                        }
-                    });
-                    ui.label(
-                        RichText::new("Dịch sang Tiếng Việt, offline trên máy.")
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                    );
-                });
-
-                ui.add_space(10.0);
-
-                // Card 4: Multi-Monitor
-                saas_card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Đa màn hình (Multi-Monitor)")
-                                .size(13.5)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if saas_pill_button(ui, "Quét lại", false).clicked() {
-                                if let Ok(mut st) = self.shared.lock() {
-                                    st.monitors = platform::enumerate_monitors();
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (idx, mon) in snapshot.monitors.iter().enumerate() {
-                            let label = format!(
-                                "{} · {}x{}",
-                                mon.name,
-                                mon.work_area.width(),
-                                mon.work_area.height()
-                            );
-                            if saas_pill_button(ui, &label, false).clicked() {
-                                self.move_to_monitor(idx);
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(14.0);
-
-                // Footer action bar
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Thu gọn xuống Tray (Chỉ hiện Float Sub)")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(ACCENT_SOFT),
-                            )
-                            .fill(BG_CARD)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .rounding(Rounding::same(6.0))
-                            .min_size(egui::vec2(0.0, 32.0)),
-                        )
-                        .clicked()
-                    {
-                        self.set_float_visible(ctx, true);
-                        self.hide_settings_to_tray(ctx);
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Thoát")
-                                        .size(13.0)
-                                        .color(Color32::from_rgb(252, 165, 165)),
-                                )
-                                .fill(Color32::from_rgb(45, 22, 26))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(90, 38, 44)))
-                                .rounding(Rounding::same(6.0))
-                                .min_size(egui::vec2(84.0, 32.0)),
-                            )
-                            .clicked()
-                        {
-                            platform::stop_hooks();
-                            std::process::exit(0);
-                        }
-                    });
-                });
-                }); // ScrollArea
-            });
-    }
-
-    fn render_transcript_tab(
-        &mut self,
-        ctx: &egui::Context,
-        ui: &mut egui::Ui,
-        snapshot: &SharedOverlayState,
-    ) {
-        // Toolbar card
-        saas_card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let (btn_text, btn_fill) = if snapshot.is_capturing {
-                    ("Dừng thu âm", DANGER_RED)
                 } else {
-                    ("Bắt đầu thu âm", ACCENT_PRIMARY)
-                };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(btn_text)
-                                .size(13.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(btn_fill)
-                        .rounding(Rounding::same(6.0))
-                        .min_size(egui::vec2(124.0, 30.0)),
-                    )
-                    .clicked()
-                {
-                    self.toggle_capture();
-                }
-
-                if saas_pill_button(ui, "Nạp mẫu", false).clicked() {
-                    self.load_demo_blocks();
-                }
-
-                if saas_pill_button(ui, "Sao chép tất cả", false).clicked() {
-                    let mut text = String::new();
-                    for b in &snapshot.history {
-                        text.push_str(&format!("[{}] {}\n", b.source_lang.code(), b.source_text));
-                        if let Some(tr) = &b.translation_text {
-                            text.push_str(&format!("-> {tr}\n"));
-                        }
-                        text.push('\n');
-                    }
-                    ctx.copy_text(text);
-                    self.export_notice = Some("Đã sao chép toàn bộ cuộc trò chuyện vào clipboard.".into());
-                }
-
-                if saas_pill_button(ui, "Xuất .txt", false).clicked() {
-                    let mut text = String::new();
-                    for b in &snapshot.history {
-                        text.push_str(&format!("[{}] {}\n", b.source_lang.code(), b.source_text));
-                        if let Some(tr) = &b.translation_text {
-                            text.push_str(&format!("-> {tr}\n"));
-                        }
-                        text.push('\n');
-                    }
-                    if let Some(user_dirs) = directories::UserDirs::new() {
-                        let out_dir = user_dirs
-                            .document_dir()
-                            .unwrap_or_else(|| user_dirs.home_dir());
-                        let out_path = out_dir.join("VoiceTrans_Transcript.txt");
-                        if std::fs::write(&out_path, text).is_ok() {
-                            self.export_notice = Some(format!("Đã lưu: {}", out_path.display()));
-                        }
-                    }
-                }
-
-                if saas_pill_button(ui, "Xóa", false).clicked() {
-                    if let Ok(mut st) = self.shared.lock() {
-                        st.blocks.clear();
-                        st.history.clear();
-                        st.partial = None;
-                        st.partial_translation = None;
-                    }
-                    self.export_notice = None;
+                    ui.label(
+                        RichText::new("Nghe âm thanh đang phát trên máy và dịch sang tiếng Việt.")
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
                 }
             });
-
-            if snapshot.is_capturing {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Tín hiệu:").size(12.0).color(TEXT_SECONDARY));
-                    ui.add(
-                        egui::ProgressBar::new(snapshot.audio_level)
-                            .desired_width(220.0)
-                            .fill(if snapshot.audio_level > 0.1 {
-                                STATUS_GREEN
-                            } else {
-                                ACCENT_PRIMARY
-                            }),
-                    );
-                    ui.label(
-                        RichText::new(format!("{:.0} dBFS", snapshot.audio_db))
-                            .size(12.0)
-                            .color(TEXT_PRIMARY),
-                    );
-                });
-            }
-
-            if let Some(msg) = &self.export_notice {
-                ui.add_space(4.0);
-                ui.label(RichText::new(msg).size(12.0).color(ACCENT_SOFT));
+            if let Some(warning) = &snapshot.capture_warning {
+                ui.label(RichText::new(warning).size(12.0).color(TEXT_DANGER));
             }
         });
+    }
 
-        ui.add_space(10.0);
-
-        // Full conversation history area
-        let avail_h = (ui.available_height() - 48.0).max(160.0);
-        egui::Frame::none()
-            .fill(BG_CARD)
-            .rounding(Rounding::same(10.0))
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .inner_margin(egui::Margin::same(14.0))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.set_min_height(avail_h);
-                egui::ScrollArea::vertical()
-                    .max_height(avail_h)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if snapshot.history.is_empty() && snapshot.partial.is_none() {
-                            ui.label(
-                                RichText::new(
-                                    "Chưa có nội dung cuộc trò chuyện. Bấm 'Bắt đầu thu âm' hoặc 'Nạp mẫu' để xem toàn bộ lịch sử tại đây.",
-                                )
-                                .size(13.0)
-                                .color(TEXT_SECONDARY),
-                            );
-                        } else {
-                            for block in &snapshot.history {
-                                egui::Frame::none()
-                                    .fill(BG_ELEVATED)
-                                    .rounding(Rounding::same(8.0))
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .inner_margin(egui::Margin::same(10.0))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        let mut preview_cfg = snapshot.config.clone();
-                                        preview_cfg.text_size = 16.0;
-                                        preview_cfg.mode = OverlayMode::Bilingual;
-                                        render_block(
-                                            ui,
-                                            block,
-                                            &preview_cfg,
-                                            snapshot.loading_model,
-                                        );
-                                    });
-                                ui.add_space(6.0);
-                            }
-                            if let Some(p) = &snapshot.partial {
-                                ui.label(
-                                    RichText::new(p)
-                                        .italics()
-                                        .size(13.0)
-                                        .color(ACCENT_SOFT),
-                                );
-                                if let Some(t) = &snapshot.partial_translation {
-                                    ui.label(RichText::new(t).italics().size(13.0).color(TEXT_SECONDARY));
-                                }
-                            }
-                        }
-                    });
-            });
-
-        ui.add_space(10.0);
+    fn render_footer(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Thu gọn xuống Tray (Chỉ hiện Float Sub)")
-                            .size(13.0)
-                            .strong()
-                            .color(ACCENT_SOFT),
-                    )
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(6.0))
-                    .min_size(egui::vec2(0.0, 32.0)),
-                )
-                .clicked()
-            {
+            if ui_theme::button(ui, "Thu gọn, chỉ hiện Float Sub", ButtonKind::Secondary).clicked() {
                 self.set_float_visible(ctx, true);
                 self.hide_settings_to_tray(ctx);
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui_theme::button(ui, "Thoát", ButtonKind::Destructive).clicked() {
+                    platform::stop_hooks();
+                    std::process::exit(0);
+                }
+            });
         });
     }
+
+    fn render_settings_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.render_float_sub_card(ctx, ui, snapshot);
+            ui.add_space(10.0);
+            self.render_translation_card(ui, snapshot);
+            ui.add_space(10.0);
+            self.render_monitor_card(ui, snapshot);
+            ui.add_space(10.0);
+            ui_theme::card(ui, Some("Ứng dụng"), |ui| {
+                let mut on = snapshot.config.minimize_to_tray_on_close;
+                let title = "Thu gọn xuống khay khi đóng cửa sổ";
+                ui_theme::row(ui, title, Some("Tắt để thoát hẳn khi đóng cửa sổ."), |ui| {
+                    if ui_theme::switch(ui, &mut on, title) {
+                        self.edit_config(|c| c.minimize_to_tray_on_close = on);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        });
+    }
+
+    fn render_float_sub_card(&self, ctx: &egui::Context, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+        let config = &snapshot.config;
+        ui_theme::card(ui, Some("Phụ đề nổi (Float Sub)"), |ui| {
+            let mut visible = snapshot.float_visible;
+            ui_theme::row(ui, "Hiển thị trên màn hình", None, |ui| {
+                if ui_theme::switch(ui, &mut visible, "Hiển thị trên màn hình") {
+                    self.set_float_visible(ctx, visible);
+                }
+            });
+            ui_theme::separator(ui);
+
+            let mut locked = config.is_locked;
+            ui_theme::row(ui, "Khóa, cho nhấp chuột xuyên qua", Some(LOCK_HINT), |ui| {
+                if ui_theme::switch(ui, &mut locked, "Khóa, cho nhấp chuột xuyên qua") {
+                    self.set_locked(ctx, locked);
+                }
+            });
+            ui_theme::separator(ui);
+
+            ui_theme::row(ui, "Nội dung", None, |ui| {
+                let modes = [OverlayMode::Bilingual, OverlayMode::TranslationOnly, OverlayMode::SourceOnly];
+                let selected = modes.iter().position(|m| *m == config.mode).unwrap_or(0);
+                if let Some(i) = ui_theme::segmented(ui, "mode", &modes.map(OverlayMode::label), selected, false) {
+                    self.edit_config(|c| c.mode = modes[i]);
+                }
+            });
+            ui_theme::separator(ui);
+
+            ui_theme::row(ui, "Dòng trên cùng", None, |ui| {
+                let orders = [LineOrder::SourceTop, LineOrder::TranslationTop];
+                let selected = orders.iter().position(|o| *o == config.line_order).unwrap_or(0);
+                if let Some(i) = ui_theme::segmented(ui, "order", &["Câu gốc", "Bản dịch"], selected, false) {
+                    self.edit_config(|c| c.line_order = orders[i]);
+                }
+            });
+            ui_theme::separator(ui);
+
+            ui_theme::row(ui, "Cỡ chữ", None, |ui| {
+                let mut size = config.text_size;
+                let slider = egui::Slider::new(&mut size, 14.0..=48.0).step_by(1.0).fixed_decimals(0).suffix(" px");
+                let resp = ui.add(slider);
+                self.apply_slider(&resp, |c| c.text_size = size);
+            });
+            ui_theme::separator(ui);
+
+            ui_theme::row(ui, "Độ đậm nền", Some("0% ẩn hẳn nền, chữ vẫn rõ nét."), |ui| {
+                let mut opacity = config.bg_opacity;
+                let resp = ui.add(bg_opacity_slider(&mut opacity));
+                self.apply_slider(&resp, |c| c.bg_opacity = opacity);
+            });
+        });
+    }
+
+    fn render_translation_card(&mut self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+        ui_theme::card(ui, Some("Ngôn ngữ và model"), |ui| {
+            ui_theme::row(ui, "Ngôn ngữ nguồn", Some("Dịch sang tiếng Việt."), |ui| {
+                let modes = [SourceMode::Auto, SourceMode::En, SourceMode::Zh];
+                let selected = modes.iter().position(|m| *m == snapshot.config.source_mode).unwrap_or(0);
+                let labels = ["Tự động", "Tiếng Anh", "Tiếng Trung"];
+                if let Some(i) = ui_theme::segmented(ui, "source", &labels, selected, false) {
+                    self.set_source_mode(modes[i]);
+                }
+            });
+            ui_theme::separator(ui);
+
+            let dir = &self.models_dir;
+            let components = [
+                ("Sherpa Engine", model_manager::resolve_sherpa_c_api_path(dir).exists()),
+                ("ONNX Runtime", model_manager::resolve_ort_lib_path(dir).exists()),
+                ("Silero VAD", dir.join("vad/silero_vad.onnx").exists()),
+                (
+                    "SenseVoice",
+                    dir.join(model_manager::ASR_MODEL).exists() && dir.join(model_manager::ASR_TOKENS).exists(),
+                ),
+                ("Model dịch", model_manager::missing_nmt_files(dir).is_empty()),
+            ];
+            ui_theme::row(ui, "Engine và model", None, |ui| {
+                if ui_theme::button(ui, "Kiểm tra lại", ButtonKind::Secondary).clicked() {
+                    if model_manager::check_missing_components(&self.models_dir).is_empty() {
+                        self.refresh_engine_state();
+                    } else {
+                        self.start_download();
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (label, ok) in components {
+                    ui_theme::check_item(ui, label, ok);
+                }
+            });
+            let path = self.models_dir.display().to_string();
+            ui.add(egui::Label::new(RichText::new(&path).size(11.5).color(TEXT_SECONDARY)).truncate())
+                .on_hover_text(path);
+        });
+    }
+
+    fn render_monitor_card(&self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+        ui_theme::card(ui, Some("Màn hình"), |ui| {
+            for (idx, mon) in snapshot.monitors.iter().enumerate() {
+                let size = format!("{} × {}", mon.work_area.width(), mon.work_area.height());
+                ui.push_id(idx, |ui| {
+                    ui_theme::row(ui, &mon.name, Some(&size), |ui| {
+                        if ui_theme::button(ui, "Đưa Float Sub đến đây", ButtonKind::Secondary).clicked() {
+                            self.move_to_monitor(idx);
+                        }
+                    });
+                });
+                ui_theme::separator(ui);
+            }
+            ui_theme::row(ui, "Vừa cắm thêm màn hình?", None, |ui| {
+                if ui_theme::button(ui, "Quét lại", ButtonKind::Secondary).clicked() {
+                    self.edit(|st| st.monitors = platform::enumerate_monitors());
+                }
+            });
+        });
+    }
+
+    fn render_transcript_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+        ui.horizontal_wrapped(|ui| {
+            if ui_theme::button(ui, "Sao chép tất cả", ButtonKind::Secondary).clicked() {
+                ctx.copy_text(transcript_text(&snapshot.history));
+                self.export_notice = Some("Đã sao chép toàn bộ cuộc trò chuyện.".into());
+            }
+            if ui_theme::button(ui, "Xuất .txt", ButtonKind::Secondary).clicked() {
+                if let Some(user_dirs) = directories::UserDirs::new() {
+                    let out_dir = user_dirs.document_dir().unwrap_or_else(|| user_dirs.home_dir());
+                    let out_path = out_dir.join("VoiceTrans_Transcript.txt");
+                    self.export_notice = Some(match std::fs::write(&out_path, transcript_text(&snapshot.history)) {
+                        Ok(()) => format!("Đã lưu: {}", out_path.display()),
+                        Err(e) => format!("Không lưu được {}: {e}", out_path.display()),
+                    });
+                }
+            }
+            if ui_theme::button(ui, "Nạp phụ đề mẫu", ButtonKind::Secondary).clicked() {
+                self.load_demo_blocks();
+            }
+            if ui_theme::button(ui, "Xóa", ButtonKind::Destructive).clicked() {
+                self.edit(|st| {
+                    st.blocks.clear();
+                    st.history.clear();
+                    st.partial = None;
+                    st.partial_translation = None;
+                });
+                self.export_notice = None;
+            }
+        });
+        if let Some(msg) = &self.export_notice {
+            ui.label(RichText::new(msg).size(12.0).color(ACCENT_SOFT));
+        }
+        ui.add_space(2.0);
+
+        let look = BlockLook {
+            text_size: 16.0,
+            mode: OverlayMode::Bilingual,
+            line_order: snapshot.config.line_order,
+            shadow: 0,
+        };
+        ui_theme::card(ui, None, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                if snapshot.history.is_empty() && snapshot.partial.is_none() {
+                    ui.add_space(ui.available_height() * 0.32);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Chưa có nội dung").font(semibold(15.0)).color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new("Bấm “Bắt đầu thu âm” rồi phát video hoặc cuộc họp trên máy.")
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                    return;
+                }
+                for (i, block) in snapshot.history.iter().enumerate() {
+                    if i > 0 {
+                        ui_theme::separator(ui);
+                    }
+                    render_block(ui, block, &look, snapshot.loading_model);
+                }
+                if let Some(p) = &snapshot.partial {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(p).size(13.0).color(ACCENT_SOFT));
+                    if let Some(t) = &snapshot.partial_translation {
+                        ui.label(RichText::new(t).size(13.0).color(TEXT_SECONDARY));
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// How the locked float sub is moved, under its switch.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const LOCK_HINT: &str = "Vẫn di chuyển được: nhấn giữ phụ đề khoảng 0,4 giây rồi kéo.";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const LOCK_HINT: &str = "Mở khóa để di chuyển phụ đề.";
+
+/// 0 % (no background at all) to 95 %.
+fn bg_opacity_slider(opacity: &mut f32) -> egui::Slider<'_> {
+    egui::Slider::new(opacity, BG_OPACITY_MIN..=BG_OPACITY_MAX)
+        .step_by(0.01)
+        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+        .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0))
+}
+
+/// The whole conversation as plain text, for the clipboard and the .txt export.
+fn transcript_text(history: &[SubtitleBlock]) -> String {
+    let mut text = String::new();
+    for b in history {
+        text.push_str(&format!("[{}] {}\n", b.source_lang.code(), b.source_text));
+        if let Some(tr) = &b.translation_text {
+            text.push_str(&format!("-> {tr}\n"));
+        }
+        text.push('\n');
+    }
+    text
 }
 
 /// Pure Float Sub Viewport — ZERO buttons, press-and-hold drag in any mode.
@@ -1340,12 +1020,7 @@ fn render_float_sub_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedOverl
         if let Ok(mut st) = shared.lock() {
             st.hwnd_initialized = true;
         }
-        platform::init_float_overlay_window(
-            ctx,
-            "VoiceTrans Subtitle",
-            snapshot.config.is_locked,
-            snapshot.config.bg_opacity,
-        );
+        platform::init_float_overlay_window(ctx, "VoiceTrans Subtitle", snapshot.config.is_locked);
     }
 
     if let Some((px, py)) = snapshot.pending_position.take() {
@@ -1361,141 +1036,148 @@ fn render_float_sub_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedOverl
     let hold_armed = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("float_sub_hold_armed"))).unwrap_or(false);
     #[cfg(target_os = "windows")]
     let hold_armed = false;
-    let hold_dragging = platform::is_hold_dragging() || hold_armed;
-    let bg_alpha = (snapshot.config.bg_opacity.clamp(0.1, 0.95) * 255.0) as u8;
-    let frame_style = float_sub_frame(bg_alpha);
+    let moving = platform::is_hold_dragging() || hold_armed;
 
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::TRANSPARENT;
-    visuals.panel_fill = Color32::TRANSPARENT;
-    ctx.set_visuals(visuals);
+    egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+        let rect = paint_float_sub(ui, &snapshot, moving);
 
-    egui::CentralPanel::default()
-        .frame(egui::Frame::none())
-        .show(ctx, |ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        #[cfg(not(target_os = "windows"))]
+        if hold_to_move(ctx, ui, rect, shared, snapshot.config.is_locked) != hold_armed {
+            ctx.request_repaint(); // redraw the frame highlight
+        }
+
+        // Auto-fit Float Sub window height so wrapped subtitles are never clipped
+        let desired_h = rect.height().ceil().clamp(52.0, 420.0);
+        let current_size = ctx.input(|i| i.screen_rect().size());
+        if (desired_h - current_size.y).abs() > 4.0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                current_size.x.max(FLOAT_SUB_SIZE.0 as f32),
+                desired_h,
+            )));
+        }
+    });
+}
+
+/// Paints the float sub and returns its bounds: text over a background that alone follows the opacity setting.
+fn paint_float_sub(ui: &mut egui::Ui, snapshot: &SharedOverlayState, moving: bool) -> egui::Rect {
+    let config = &snapshot.config;
+    let look = BlockLook {
+        text_size: config.text_size,
+        mode: config.mode,
+        line_order: config.line_order,
+        shadow: text_shadow_alpha(config.bg_opacity),
+    };
+    let size = config.text_size;
+    let note = |ui: &mut egui::Ui, text: &str, size: f32, color| {
+        ui_theme::subtitle_text(ui, text, regular(size), color, look.shadow);
+    };
+
+    let rect = float_sub_frame(float_sub_bg_alpha(config.bg_opacity))
+        .show(ui, |ui| {
             // Subtitle text is not selectable: a press on the float sub moves it.
             ui.style_mut().interaction.selectable_labels = false;
-            let frame_resp = frame_style.show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if let Some(warn) = &snapshot.capture_warning {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(warn)
-                                .size(snapshot.config.text_size * 0.7)
-                                .color(Color32::from_rgb(252, 165, 165)),
-                        )
-                        .wrap(),
-                    );
-                }
-
-                if snapshot.blocks.is_empty() && snapshot.partial.is_none() {
-                    let status = if snapshot.is_capturing {
-                        "Đang lắng nghe âm thanh hệ thống..."
-                    } else {
-                        float_sub_idle_hint(snapshot.config.is_locked)
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(status)
-                                .size(snapshot.config.text_size * 0.72)
-                                .color(TEXT_SECONDARY),
-                        )
-                        .wrap(),
-                    );
+            ui.set_min_width(ui.available_width());
+            if let Some(warn) = &snapshot.capture_warning {
+                note(ui, warn, size * 0.68, TEXT_DANGER);
+            }
+            if snapshot.blocks.is_empty() && snapshot.partial.is_none() {
+                let status = if snapshot.is_capturing {
+                    "Đang lắng nghe âm thanh hệ thống…"
                 } else {
-                    for block in &snapshot.blocks {
-                        render_block(ui, block, &snapshot.config, snapshot.loading_model);
-                    }
-                    if let Some(p) = &snapshot.partial {
-                        if snapshot.config.mode != OverlayMode::TranslationOnly {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(p)
-                                        .italics()
-                                        .size(snapshot.config.text_size * 0.65)
-                                        .color(TEXT_SECONDARY),
-                                )
-                                .wrap(),
-                            );
-                        }
-                        // Draft translation of the sentence still being spoken.
-                        if let (Some(t), true) = (
-                            &snapshot.partial_translation,
-                            snapshot.config.mode != OverlayMode::SourceOnly,
-                        ) {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(t)
-                                        .italics()
-                                        .size(snapshot.config.text_size * 0.8)
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    }
+                    float_sub_idle_hint(config.is_locked)
+                };
+                note(ui, status, size * 0.68, FLOAT_SOURCE);
+                return;
+            }
+            for (i, block) in snapshot.blocks.iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(4.0);
                 }
-            });
-
-            let (x_range, y, stroke) =
-                float_sub_top_border(frame_resp.response.rect, hold_dragging, snapshot.config.is_locked);
-            ui.painter().hline(x_range, y, stroke);
-
-            #[cfg(not(target_os = "windows"))]
-            if hold_to_move(ctx, ui, frame_resp.response.rect, shared, snapshot.config.is_locked)
-                != hold_armed
-            {
-                ctx.request_repaint(); // redraw the frame highlight
+                render_block(ui, block, &look, snapshot.loading_model);
             }
-
-            // Auto-fit Float Sub window height so wrapped subtitles are never clipped
-            let desired_h = (frame_resp.response.rect.height() + 2.0).clamp(86.0, 420.0);
-            let current_size = ctx.input(|i| i.screen_rect().size());
-            if (desired_h - current_size.y).abs() > 4.0 {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                    current_size.x.max(680.0),
-                    desired_h,
-                )));
+            if let Some(p) = &snapshot.partial {
+                if config.mode != OverlayMode::TranslationOnly {
+                    note(ui, p, size * 0.65, FLOAT_PARTIAL);
+                }
+                // Draft translation of the sentence still being spoken.
+                if let (Some(t), true) = (&snapshot.partial_translation, config.mode != OverlayMode::SourceOnly) {
+                    note(ui, t, size * 0.8, FLOAT_SOURCE);
+                }
             }
-        });
+        })
+        .response
+        .rect;
+
+    match float_sub_border(config.bg_opacity, moving, config.is_locked) {
+        FloatSubBorder::Hidden => {}
+        FloatSubBorder::Top(stroke) => {
+            let x = egui::Rangef::new(rect.left() + FLOAT_SUB_ROUNDING, rect.right() - FLOAT_SUB_ROUNDING);
+            ui.painter().hline(x, rect.top() + 0.5, stroke);
+        }
+        FloatSubBorder::Outline(stroke) => {
+            let inset = rect.shrink(stroke.width / 2.0);
+            ui.painter().rect_stroke(inset, FLOAT_SUB_ROUNDING, stroke);
+        }
+    }
+    rect
 }
 
 /// Corner radius of the float sub's background.
-const FLOAT_SUB_ROUNDING: f32 = 12.0;
+const FLOAT_SUB_ROUNDING: f32 = 14.0;
+/// The original sentence, and notices: dimmer than the translation, still clear over bright video.
+const FLOAT_SOURCE: Color32 = Color32::from_rgb(214, 220, 232);
+/// Words still being recognised.
+const FLOAT_PARTIAL: Color32 = Color32::from_rgb(182, 190, 206);
 
-/// The float sub's background: a rounded box at the user's opacity, with no outline (only a top border).
+/// At or below this opacity the float sub shows nothing but its text.
+const BG_HIDDEN_AT: f32 = 0.01;
+
+/// The background's alpha for an opacity setting; 0 when it is hidden.
+fn float_sub_bg_alpha(bg_opacity: f32) -> u8 {
+    if bg_opacity <= BG_HIDDEN_AT {
+        return 0;
+    }
+    (bg_opacity.min(BG_OPACITY_MAX) * 255.0).round() as u8
+}
+
+/// The less background there is behind the text, the stronger its shadow.
+fn text_shadow_alpha(bg_opacity: f32) -> u8 {
+    egui::lerp(230.0..=90.0, bg_opacity.clamp(0.0, 1.0)).round() as u8
+}
+
+/// The float sub's background: a rounded box at the user's opacity, with no outline. The only place that opacity is
+/// applied, on every platform.
 fn float_sub_frame(bg_alpha: u8) -> egui::Frame {
     egui::Frame::none()
-        .fill(Color32::from_rgba_unmultiplied(11, 13, 18, bg_alpha))
+        .fill(Color32::from_rgba_unmultiplied(18, 20, 25, bg_alpha))
         .rounding(Rounding::same(FLOAT_SUB_ROUNDING))
-        .inner_margin(egui::Margin::same(14.0))
+        .inner_margin(egui::Margin::symmetric(18.0, 12.0))
 }
 
-/// The float sub's only border: one line along its top edge, between the rounded corners. It turns into the
-/// accent colour while a press-and-hold has armed a move.
-fn float_sub_top_border(rect: egui::Rect, moving: bool, locked: bool) -> (egui::Rangef, f32, Stroke) {
-    let color = if moving {
-        ACCENT_SOFT
-    } else if locked {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FloatSubBorder {
+    Hidden,
+    /// Idle: a hairline along the top edge, between the rounded corners.
+    Top(Stroke),
+    /// Being moved: the accent all around, so its bounds show even with a hidden background.
+    Outline(Stroke),
+}
+
+fn float_sub_border(bg_opacity: f32, moving: bool, locked: bool) -> FloatSubBorder {
+    if moving {
+        FloatSubBorder::Outline(Stroke::new(2.0_f32, ACCENT_SOFT))
+    } else if float_sub_bg_alpha(bg_opacity) == 0 {
+        FloatSubBorder::Hidden
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 52)
-    };
-    let x_range = egui::Rangef::new(rect.left() + FLOAT_SUB_ROUNDING, rect.right() - FLOAT_SUB_ROUNDING);
-    (x_range, rect.top(), Stroke::new(if moving { 2.0_f32 } else { 1.0_f32 }, color))
+        // Fades with the background instead of floating above it.
+        let strength = if locked { 24.0 } else { 52.0 } * (bg_opacity / 0.5).min(1.0);
+        FloatSubBorder::Top(Stroke::new(1.0_f32, Color32::from_white_alpha(strength.round() as u8)))
+    }
 }
 
 /// Hint shown on an empty float sub, matching how it moves on this platform.
-#[cfg(target_os = "windows")]
-fn float_sub_idle_hint(_locked: bool) -> &'static str {
-    "VoiceTrans sẵn sàng — nhấn giữ chuột để di chuyển"
-}
-
-/// Hint shown on an empty float sub, matching how it moves on this platform.
-#[cfg(not(target_os = "windows"))]
 fn float_sub_idle_hint(locked: bool) -> &'static str {
-    if locked {
+    if locked && cfg!(not(any(target_os = "windows", target_os = "macos"))) {
         "VoiceTrans sẵn sàng — mở khóa trong cửa sổ chính để di chuyển"
     } else {
         "VoiceTrans sẵn sàng — nhấn giữ chuột để di chuyển"
@@ -1590,8 +1272,8 @@ struct FloatSubMove {
 /// macOS/Linux: press and hold the float sub for 350 ms, then drag to move it (README rule; Windows does the same
 /// through its global mouse hook). While armed the pointer is the move pointer and the frame is highlighted; the
 /// first drag after arming hands the move to the OS (`ViewportCommand::StartDrag`). The position is saved once
-/// the window stops moving. Locked (click-through), the window gets no pointer events on macOS (a global mouse
-/// hook needs the Accessibility permission), so it is moved after unlocking. Returns whether the move is armed.
+/// the window stops moving. Locked (click-through), the window gets no pointer events: macOS then moves it through
+/// `platform::macos_hold`, and Linux after unlocking. Returns whether the move is armed.
 #[cfg(not(target_os = "windows"))]
 fn hold_to_move(
     ctx: &egui::Context,
@@ -1639,6 +1321,7 @@ fn hold_to_move(
 
     // Save the position once the window has stayed put for half a second after moving.
     if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+        platform::set_float_rect(r);
         match st.last_pos {
             Some((p, _)) if p != r.min => st.last_pos = Some((r.min, now)),
             None => {
@@ -1676,93 +1359,63 @@ fn pending_translation_text(source_lang: SourceLang, loading: Option<SourceLang>
     }
 }
 
-fn render_block(
-    ui: &mut egui::Ui,
-    block: &SubtitleBlock,
-    config: &AppConfig,
-    loading: Option<SourceLang>,
-) {
-    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+/// How a sentence is drawn: on the float sub at the user's settings, or in the transcript.
+struct BlockLook {
+    text_size: f32,
+    mode: OverlayMode,
+    line_order: LineOrder,
+    /// Text shadow strength; 0 for none.
+    shadow: u8,
+}
+
+fn render_block(ui: &mut egui::Ui, block: &SubtitleBlock, look: &BlockLook, loading: Option<SourceLang>) {
+    let size = look.text_size;
     if block.kind == UtteranceKind::Music {
-        ui.add(
-            egui::Label::new(
-                RichText::new("♪ Đang phát nhạc")
-                    .size(config.text_size * 0.75)
-                    .color(Color32::from_rgb(196, 168, 255)),
-            )
-            .wrap(),
-        );
+        let color = Color32::from_rgb(205, 184, 255);
+        ui.horizontal(|ui| {
+            ui_theme::music_note(ui, size * 0.75, color);
+            ui_theme::subtitle_text(ui, "Đang phát nhạc", regular(size * 0.72), color, look.shadow);
+        });
         return;
     }
 
-    let show_source = config.mode != OverlayMode::TranslationOnly;
-    let show_translation = config.mode != OverlayMode::SourceOnly;
-
-    let render_source = |ui: &mut egui::Ui| {
-        ui.horizontal_wrapped(|ui| {
-            let badge_bg = match block.source_lang {
-                SourceLang::En => ACCENT_PRIMARY,
-                SourceLang::Zh => ACCENT_SOFT,
-            };
-            egui::Frame::none()
-                .fill(badge_bg)
-                .rounding(Rounding::same(3.0))
-                .inner_margin(egui::Margin::symmetric(5.0, 1.0))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(block.source_lang.code())
-                            .font(FontId::proportional((config.text_size * 0.45).max(10.0)))
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
-                });
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&block.source_text)
-                        .size(config.text_size * 0.65)
-                        .color(Color32::from_rgb(180, 190, 210)),
-                )
-                .wrap(),
-            );
+    let source = |ui: &mut egui::Ui| {
+        // Badge first, then the sentence with a hanging indent.
+        ui.horizontal_top(|ui| {
+            let font = regular(size * 0.68);
+            let line_height = ui.fonts(|f| f.row_height(&font));
+            ui_theme::language_badge(ui, block.source_lang.code(), (size * 0.44).max(10.0), line_height);
+            ui.vertical(|ui| {
+                ui_theme::subtitle_text(ui, &block.source_text, font, FLOAT_SOURCE, look.shadow);
+            });
         });
     };
-
-    let render_translation = |ui: &mut egui::Ui| {
-        let text = if let Some(tr) = &block.translation_text {
-            RichText::new(tr)
-                .size(config.text_size)
-                .color(Color32::from_rgb(235, 240, 248))
+    let translation = |ui: &mut egui::Ui| {
+        let (text, font, color) = if let Some(tr) = &block.translation_text {
+            (tr.as_str(), semibold(size), TEXT_PRIMARY)
         } else if block.failed {
-            RichText::new("Lỗi dịch")
-                .size(config.text_size * 0.8)
-                .color(Color32::from_rgb(252, 165, 165))
+            ("Lỗi dịch", regular(size * 0.8), TEXT_DANGER)
         } else {
-            RichText::new(pending_translation_text(block.source_lang, loading))
-                .italics()
-                .size(config.text_size * 0.7)
-                .color(TEXT_SECONDARY)
+            (pending_translation_text(block.source_lang, loading), regular(size * 0.7), FLOAT_PARTIAL)
         };
-        ui.add(egui::Label::new(text).wrap());
+        ui_theme::subtitle_text(ui, text, font, color, look.shadow);
     };
 
-    match config.line_order {
-        LineOrder::SourceTop => {
-            if show_source {
-                render_source(ui);
-            }
-            if show_translation {
-                render_translation(ui);
-            }
+    let show_source = look.mode != OverlayMode::TranslationOnly;
+    let show_translation = look.mode != OverlayMode::SourceOnly;
+    let source_first = look.line_order == LineOrder::SourceTop;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        if show_source && source_first {
+            source(ui);
         }
-        LineOrder::TranslationTop => {
-            if show_translation {
-                render_translation(ui);
-            }
-            if show_source {
-                render_source(ui);
-            }
+        if show_translation {
+            translation(ui);
         }
-    }
+        if show_source && !source_first {
+            source(ui);
+        }
+    });
 }
 
 #[allow(dead_code)]
@@ -1810,29 +1463,165 @@ mod hold_to_move_tests {
     #[test]
     fn idle_hint_matches_how_the_float_sub_moves() {
         assert_eq!(float_sub_idle_hint(false), "VoiceTrans sẵn sàng — nhấn giữ chuột để di chuyển");
-        assert_eq!(float_sub_idle_hint(true), "VoiceTrans sẵn sàng — mở khóa trong cửa sổ chính để di chuyển");
+        #[cfg(target_os = "macos")]
+        assert_eq!(float_sub_idle_hint(true), float_sub_idle_hint(false), "press-and-hold works locked too");
+    }
+
+}
+
+#[cfg(test)]
+mod float_sub_look_tests {
+    use super::*;
+    use egui::epaint::{ClippedShape, Shape};
+
+    /// Everything the float sub paints for a demo sentence.
+    fn painted(bg_opacity: f32, moving: bool) -> (Vec<ClippedShape>, egui::Rect) {
+        let ctx = egui::Context::default();
+        ui_theme::install_fonts(&ctx, Vec::new());
+        ui_theme::apply_theme(&ctx);
+        let mut st = tests::state();
+        st.config.bg_opacity = bg_opacity;
+        st.apply_pipeline_event(tests::utterance(1, "source"));
+        st.apply_pipeline_event(tests::translated(1, "Bản dịch"));
+        let mut rect = egui::Rect::NOTHING;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                rect = paint_float_sub(ui, &st, moving);
+            });
+        });
+        (out.shapes, rect)
+    }
+
+    /// Visible fills, outlines and lines; not the text or the language badge.
+    fn visible_chrome(shapes: &[ClippedShape], bounds: egui::Rect) -> Vec<&Shape> {
+        shapes
+            .iter()
+            .map(|s| &s.shape)
+            .filter(|s| match s {
+                Shape::Rect(r) => {
+                    r.rect.width() > bounds.width() * 0.9
+                        && (r.fill.a() > 0 || (r.stroke.width > 0.0 && r.stroke.color.a() > 0))
+                }
+                Shape::LineSegment { .. } | Shape::Path(_) => true,
+                _ => false,
+            })
+            .collect()
+    }
+
+    fn text_colors(shapes: &[ClippedShape]) -> Vec<Color32> {
+        let color = |s: &ClippedShape| match &s.shape {
+            Shape::Text(t) => Some(t.override_text_color.unwrap_or(t.galley.job.sections[0].format.color)),
+            _ => None,
+        };
+        shapes.iter().filter_map(color).collect()
     }
 
     #[test]
-    fn float_sub_backdrop_is_fully_transparent_so_the_opacity_slider_decides() {
-        assert_eq!(viewport_clear_color()[3], 0.0);
+    fn zero_opacity_hides_the_fill_and_the_idle_border() {
+        for opacity in [0.0, 0.01] {
+            assert_eq!(float_sub_bg_alpha(opacity), 0);
+            for locked in [false, true] {
+                assert_eq!(float_sub_border(opacity, false, locked), FloatSubBorder::Hidden);
+            }
+            let (shapes, rect) = painted(opacity, false);
+            assert!(visible_chrome(&shapes, rect).is_empty(), "only text may be painted at {opacity}");
+            assert!(text_colors(&shapes).contains(&TEXT_PRIMARY));
+        }
+        assert_eq!(float_sub_frame(0).fill, Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn moving_shows_the_bounds_even_with_a_hidden_background() {
+        let (shapes, rect) = painted(0.0, true);
+        let chrome = visible_chrome(&shapes, rect);
+        assert_eq!(chrome.len(), 1);
+        let Shape::Rect(outline) = chrome[0] else { panic!("expected an outline, got {:?}", chrome[0]) };
+        assert_eq!((outline.fill, outline.stroke.color), (Color32::TRANSPARENT, ACCENT_SOFT));
+        assert_eq!(outline.stroke.width, 2.0);
+        assert!(rect.contains_rect(outline.visual_bounding_rect()), "inside the window, so it is not clipped");
+    }
+
+    #[test]
+    fn opacity_changes_only_the_background_never_the_text() {
+        assert_eq!(float_sub_bg_alpha(0.5), 128);
+        assert_eq!(float_sub_bg_alpha(0.95), 242);
+        assert_eq!(float_sub_bg_alpha(5.0), 242, "never above 95 %");
+        for alpha in [1, 128, 242] {
+            assert_eq!(float_sub_frame(alpha).fill.a(), alpha);
+        }
+        for opacity in [0.0, 0.3, 0.95] {
+            let (shapes, _) = painted(opacity, false);
+            let colors = text_colors(&shapes);
+            assert!(colors.contains(&TEXT_PRIMARY) && colors.contains(&FLOAT_SOURCE), "opaque text at {opacity}");
+            assert!(colors.iter().any(|c| c.r() == 0 && c.a() > 0 && c.a() < 255), "with a shadow at {opacity}");
+        }
+        assert!(text_shadow_alpha(0.0) > text_shadow_alpha(0.95));
+    }
+
+    #[test]
+    fn the_idle_float_sub_has_no_outline_only_a_faint_top_border() {
+        assert_eq!(float_sub_frame(128).stroke, Stroke::NONE);
+        let FloatSubBorder::Top(open) = float_sub_border(0.55, false, false) else { panic!() };
+        let FloatSubBorder::Top(locked) = float_sub_border(0.55, false, true) else { panic!() };
+        let FloatSubBorder::Top(faint) = float_sub_border(0.1, false, false) else { panic!() };
+        assert_eq!(open.width, 1.0);
+        assert!(open.color.a() > locked.color.a() && open.color.a() > faint.color.a());
+    }
+
+    #[test]
+    fn every_window_is_cleared_to_transparent_so_the_opacity_slider_decides() {
+        assert_eq!(viewport_clear_color(), [0.0; 4]);
     }
 }
 
 #[cfg(test)]
-mod float_sub_border_tests {
+mod main_window_tests {
     use super::*;
 
+    pub fn app(history: bool) -> VoiceTransApp {
+        let app = VoiceTransApp {
+            shared: Arc::new(Mutex::new(tests::state())),
+            engine_state: Arc::new(Mutex::new(EngineState::Ready)),
+            models_dir: std::path::PathBuf::from("/nonexistent/models"),
+            is_capturing_flag: Arc::new(AtomicBool::new(false)),
+            audio_rx: None,
+            pipeline_audio_tx: None,
+            pipeline_event_rx: None,
+            capture_handle: None,
+            pipeline_handle: None,
+            tray: None,
+            settings_visible: true,
+            active_tab: MainTab::Transcript,
+            export_notice: None,
+            float_viewport_id: float_viewport_id(),
+        };
+        app.shared.lock().unwrap().is_capturing = false;
+        if history {
+            app.load_demo_blocks();
+        }
+        app
+    }
+
     #[test]
-    fn the_float_sub_has_no_outline_only_a_top_border() {
-        assert_eq!(float_sub_frame(128).stroke, Stroke::NONE);
-        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(680.0, 100.0));
-        let (x, y, stroke) = float_sub_top_border(rect, false, false);
-        assert_eq!(y, 20.0, "along the top edge");
-        assert_eq!((x.min, x.max), (22.0, 678.0), "between the rounded corners");
-        assert_eq!(stroke.width, 1.0);
-        let (_, _, armed) = float_sub_top_border(rect, true, false);
-        assert_eq!((armed.width, armed.color), (2.0, ACCENT_SOFT));
+    fn an_idle_main_window_asks_for_no_repaint() {
+        for tab in [MainTab::Transcript, MainTab::Settings] {
+            let ctx = egui::Context::default();
+            ui_theme::install_fonts(&ctx, Vec::new());
+            ui_theme::apply_theme(&ctx);
+            let mut app = app(true);
+            app.active_tab = tab;
+            let mut delay = std::time::Duration::ZERO;
+            for frame in 0..20 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 640.0))),
+                    time: Some(frame as f64 * 0.1),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| app.render_settings_ui(ctx));
+                delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+            }
+            assert_eq!(delay, std::time::Duration::MAX, "{tab:?} keeps repainting");
+        }
     }
 }
 
@@ -1841,7 +1630,7 @@ mod tests {
     use super::*;
     use voicetrans_core::session::Utterance;
 
-    fn state() -> SharedOverlayState {
+    pub(super) fn state() -> SharedOverlayState {
         SharedOverlayState {
             config: AppConfig::default(),
             blocks: Vec::new(),
@@ -1860,7 +1649,7 @@ mod tests {
         }
     }
 
-    fn utterance(id: i64, text: &str) -> PipelineEvent {
+    pub(super) fn utterance(id: i64, text: &str) -> PipelineEvent {
         PipelineEvent::Utterance(Utterance {
             id,
             kind: UtteranceKind::Speech,
@@ -1874,7 +1663,7 @@ mod tests {
         })
     }
 
-    fn translated(id: i64, text: &str) -> PipelineEvent {
+    pub(super) fn translated(id: i64, text: &str) -> PipelineEvent {
         PipelineEvent::Translated {
             id,
             result: Ok(text.into()),

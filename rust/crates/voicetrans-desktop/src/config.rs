@@ -5,6 +5,10 @@ use std::path::PathBuf;
 use voicetrans_core::overlay::{LineOrder, OverlayMode, SavedOverlayPosition};
 use voicetrans_core::translate::SourceMode;
 
+/// Background opacity of the float sub: from fully see-through to nearly solid.
+pub const BG_OPACITY_MIN: f32 = 0.0;
+pub const BG_OPACITY_MAX: f32 = 0.95;
+
 fn default_minimize_to_tray() -> bool {
     true
 }
@@ -53,8 +57,19 @@ impl AppConfig {
         };
         fs::read_to_string(path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .map(Self::sanitized)
             .unwrap_or_default()
+    }
+
+    /// Brings values from a hand-edited or damaged file back into range.
+    fn sanitized(mut self) -> Self {
+        self.bg_opacity = if self.bg_opacity.is_finite() {
+            self.bg_opacity.clamp(BG_OPACITY_MIN, BG_OPACITY_MAX)
+        } else {
+            Self::default().bg_opacity
+        };
+        self
     }
 
     pub fn save(&self) {
@@ -92,6 +107,17 @@ mod tests {
         assert_eq!(cfg.source_mode, SourceMode::Zh);
         assert_eq!(cfg.text_size, 24.0);
         assert!(!serde_json::to_string(&cfg).unwrap().contains("target_lang"));
+    }
+
+    #[test]
+    fn bg_opacity_goes_from_fully_hidden_to_95_percent() {
+        let load = |v: f32| AppConfig { bg_opacity: v, ..AppConfig::default() }.sanitized().bg_opacity;
+        assert_eq!(load(0.0), 0.0, "0 % must survive a restart");
+        assert_eq!(load(0.05), 0.05);
+        assert_eq!(load(0.95), 0.95);
+        assert_eq!(load(-1.0), 0.0);
+        assert_eq!(load(3.0), 0.95);
+        assert_eq!(load(f32::NAN), AppConfig::default().bg_opacity);
     }
 
     #[test]
