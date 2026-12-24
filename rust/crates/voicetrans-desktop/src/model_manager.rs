@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use voicetrans_core::translate::SourceMode;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineState {
@@ -156,7 +157,15 @@ pub fn resolve_sherpa_c_api_path(models_dir: &Path) -> PathBuf {
 pub const ASR_MODEL: &str = "asr-sv/model.int8.onnx";
 pub const ASR_TOKENS: &str = "asr-sv/tokens.txt";
 
+/// Every engine and model file that is not on disk, whichever languages are in use.
 pub fn check_missing_components(models_dir: &Path) -> Vec<String> {
+    let mut missing = missing_speech_files(models_dir);
+    missing.extend(missing_nmt_files(models_dir));
+    missing
+}
+
+/// The engine libraries and speech models that are not on disk.
+fn missing_speech_files(models_dir: &Path) -> Vec<String> {
     let mut missing = Vec::new();
     let ort_path = resolve_ort_lib_path(models_dir);
     if !ort_path.exists() {
@@ -166,24 +175,135 @@ pub fn check_missing_components(models_dir: &Path) -> Vec<String> {
     if !sherpa_path.exists() {
         missing.push(sherpa_c_api_filename().to_string());
     }
-    let required = [
-        "vad/silero_vad.onnx",
-        ASR_MODEL,
-        ASR_TOKENS,
-    ];
-    for rel in required {
+    for rel in ["vad/silero_vad.onnx", ASR_MODEL, ASR_TOKENS] {
         if !models_dir.join(rel).exists() {
             missing.push(rel.to_string());
         }
     }
-    missing.extend(missing_nmt_files(models_dir));
     missing
+}
+
+/// A group of models the user can download and delete on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelPackId {
+    SpeechCore,
+    NmtEnVi,
+    NmtZhVi,
+    NmtJaEn,
+}
+
+impl ModelPackId {
+    pub const ALL: [Self; 4] = [Self::SpeechCore, Self::NmtEnVi, Self::NmtZhVi, Self::NmtJaEn];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SpeechCore => "Nhận diện giọng nói & VAD (SenseVoice)",
+            Self::NmtEnVi => "Dịch Anh → Việt (envit5)",
+            Self::NmtZhVi => "Dịch Trung → Việt (HachimiMT)",
+            Self::NmtJaEn => "Dịch Nhật → Anh (OPUS-MT)",
+        }
+    }
+
+    /// The folders that hold this pack's files and nothing else, relative to the models folder.
+    fn dirs(self) -> &'static [&'static str] {
+        match self {
+            Self::SpeechCore => &["asr-sv", "vad", "tagging"],
+            Self::NmtEnVi => &["nmt/envit5"],
+            Self::NmtZhVi => &["nmt/hachimi-zh-vi"],
+            Self::NmtJaEn => &["nmt/opus-mt-ja-en"],
+        }
+    }
+
+    /// Whether the catalog file saved at `dest` is part of this pack.
+    fn owns(self, dest: &str) -> bool {
+        self.dirs().iter().any(|dir| Path::new(dest).starts_with(dir))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPackStatus {
+    pub id: ModelPackId,
+    pub name: &'static str,
+    pub quantization: &'static str,
+    /// Size of the whole pack in the catalog.
+    pub expected_bytes: u64,
+    /// What the pack takes on disk, without partial downloads.
+    pub disk_bytes: u64,
+    /// Everything a session needs from this pack is on disk.
+    pub installed: bool,
+}
+
+/// The catalog's files that belong to `packs`.
+fn pack_files(cfg: ModelsConfig, packs: &[ModelPackId]) -> Vec<FileEntry> {
+    cfg.files.into_iter().chain(cfg.nmt).filter(|f| packs.iter().any(|p| p.owns(&f.dest))).collect()
+}
+
+fn pack_installed(models_dir: &Path, pack: ModelPackId) -> bool {
+    if pack == ModelPackId::SpeechCore {
+        return missing_speech_files(models_dir).is_empty();
+    }
+    let mut dests = nmt_dests(models_dir).into_iter().filter(|d| pack.owns(d)).peekable();
+    dests.peek().is_some() && dests.all(|d| models_dir.join(d).exists())
+}
+
+pub fn inspect_model_packs(models_dir: &Path) -> Vec<ModelPackStatus> {
+    let status = |id: ModelPackId| {
+        let mut on_disk = Vec::new();
+        for dir in id.dirs() {
+            list_files(&models_dir.join(dir), true, &mut on_disk);
+        }
+        ModelPackStatus {
+            id,
+            name: id.name(),
+            quantization: "int8",
+            expected_bytes: load_catalog(models_dir)
+                .map(|cfg| pack_files(cfg, &[id]).iter().map(|f| f.size).sum())
+                .unwrap_or(0),
+            disk_bytes: on_disk.iter().filter(|(path, _)| !has_suffix(path, &TEMP_SUFFIXES)).map(|(_, size)| size).sum(),
+            installed: pack_installed(models_dir, id),
+        }
+    };
+    ModelPackId::ALL.into_iter().map(status).collect()
+}
+
+/// The packs a session in `mode` cannot start without and that are not installed. `Auto` starts with English or
+/// Chinese alone; the ja-en model is no substitute, since Japanese reaches Vietnamese through the English one.
+pub fn missing_packs(models_dir: &Path, mode: SourceMode) -> Vec<ModelPackId> {
+    use ModelPackId::*;
+    let missing = |packs: &[ModelPackId]| -> Vec<ModelPackId> {
+        packs.iter().copied().filter(|p| !pack_installed(models_dir, *p)).collect()
+    };
+    match mode {
+        SourceMode::En => missing(&[SpeechCore, NmtEnVi]),
+        SourceMode::Zh => missing(&[SpeechCore, NmtZhVi]),
+        SourceMode::Ja => missing(&[SpeechCore, NmtJaEn, NmtEnVi]),
+        SourceMode::Auto => {
+            let mut packs = missing(&[SpeechCore]);
+            let translation = missing(&[NmtEnVi, NmtZhVi]);
+            if translation.len() == 2 {
+                packs.extend(translation);
+            }
+            packs
+        }
+    }
+}
+
+/// What the app downloads on its own: everything on the first run, when no model is on disk; later only what
+/// `mode` needs, so the packs the user deleted stay deleted.
+pub fn packs_to_download(models_dir: &Path, mode: SourceMode) -> Vec<ModelPackId> {
+    if inspect_model_packs(models_dir).iter().all(|p| p.disk_bytes == 0) {
+        ModelPackId::ALL.to_vec()
+    } else {
+        missing_packs(models_dir, mode)
+    }
 }
 
 /// Folders inside the models folder that hold downloaded models (`asr` is left over from older catalogs).
 const MODEL_DIRS: [&str; 5] = ["asr", "asr-sv", "vad", "tagging", "nmt"];
 /// Endings of partial downloads and of archives that are only needed until they are unpacked.
 const TEMP_SUFFIXES: [&str; 4] = [".part", ".tmp", ".zip", ".tar.bz2"];
+/// The engine archive while it downloads, in the models folder itself.
+const ENGINE_ARCHIVE_TMP: &str = "sherpa_engine.tar.bz2.tmp";
 const ENGINE_SUFFIXES: [&str; 3] = [".dll", ".so", ".dylib"];
 
 /// Disk use of the models folder, in bytes. Files the app did not download (`models.json` included) are not
@@ -293,7 +413,36 @@ pub fn clear_all_models_cache(models_dir: &Path) -> Result<u64, String> {
         failures.push(e);
         0
     });
-    for name in MODEL_DIRS {
+    freed += remove_dirs(models_dir, &MODEL_DIRS, &mut failures);
+    cleared(freed, failures)
+}
+
+/// Deletes one pack with its partial downloads, and returns the bytes freed. Not to be called while capturing or
+/// downloading. Like [`clear_all_models_cache`], keeps the engine libraries.
+pub fn delete_model_pack(models_dir: &Path, pack: ModelPackId) -> Result<u64, String> {
+    let nmt = models_dir.join("nmt");
+    if pack != ModelPackId::SpeechCore && fs::symlink_metadata(&nmt).is_ok_and(|m| m.is_symlink()) {
+        // Its folders are outside the models folder.
+        return Err(format!("Không xóa được {}: đây là liên kết", nmt.display()));
+    }
+    let mut failures = Vec::new();
+    let mut freed = remove_dirs(models_dir, pack.dirs(), &mut failures);
+    if pack == ModelPackId::SpeechCore {
+        let archive = models_dir.join(ENGINE_ARCHIVE_TMP);
+        let size = fs::metadata(&archive).map_or(0, |m| m.len());
+        match fs::remove_file(&archive) {
+            Ok(()) => freed += size,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("{}: {e}", archive.display())),
+        }
+    }
+    cleared(freed, failures)
+}
+
+/// Deletes these folders of the models folder, and returns the bytes freed.
+fn remove_dirs(models_dir: &Path, names: &[&str], failures: &mut Vec<String>) -> u64 {
+    let mut freed = 0;
+    for name in names {
         let dir = models_dir.join(name);
         let mut files = Vec::new();
         list_files(&dir, true, &mut files);
@@ -303,7 +452,7 @@ pub fn clear_all_models_cache(models_dir: &Path) -> Result<u64, String> {
             Err(e) => failures.push(format!("{}: {e}", dir.display())),
         }
     }
-    cleared(freed, failures)
+    freed
 }
 
 fn cleared(freed: u64, failures: Vec<String>) -> Result<u64, String> {
@@ -319,8 +468,51 @@ pub fn spawn_download_missing(
     state: Arc<Mutex<EngineState>>,
     on_update: impl Fn() + Send + 'static,
 ) {
+    spawn_download(state, on_update, move |on_progress| download_all_missing(&models_dir, on_progress));
+}
+
+/// Downloads the files of `packs` that are missing or damaged.
+pub fn spawn_download_packs(
+    models_dir: PathBuf,
+    packs: Vec<ModelPackId>,
+    state: Arc<Mutex<EngineState>>,
+    wake_ui: impl Fn() + Send + Sync + 'static,
+) {
+    spawn_download(state, wake_ui, move |on_progress| download_packs(&models_dir, &packs, false, on_progress));
+}
+
+pub fn spawn_download_pack(
+    models_dir: PathBuf,
+    pack: ModelPackId,
+    state: Arc<Mutex<EngineState>>,
+    wake_ui: impl Fn() + Send + Sync + 'static,
+) {
+    spawn_download_packs(models_dir, vec![pack], state, wake_ui);
+}
+
+/// Downloads the whole pack again. Each installed file stays until its new copy is verified, so a failed download
+/// (no network) leaves the pack usable. Not to be called while capturing.
+pub fn force_redownload_pack(
+    models_dir: PathBuf,
+    pack: ModelPackId,
+    state: Arc<Mutex<EngineState>>,
+    wake_ui: impl Fn() + Send + Sync + 'static,
+) {
+    spawn_download(state, wake_ui, move |on_progress| download_packs(&models_dir, &[pack], true, on_progress));
+}
+
+/// Runs `job` on its own thread and keeps `state` up to date. Does nothing while another download runs: both would
+/// write the same partial files.
+fn spawn_download(
+    state: Arc<Mutex<EngineState>>,
+    on_update: impl Fn() + Send + 'static,
+    job: impl FnOnce(&dyn Fn(f32, String)) -> Result<(), String> + Send + 'static,
+) {
     // Set before the thread starts: it first hashes the files on disk, and they must not be cleared meanwhile.
     if let Ok(mut guard) = state.lock() {
+        if matches!(*guard, EngineState::Downloading { .. }) {
+            return;
+        }
         *guard = EngineState::Downloading { progress: 0.0, detail: "Đang chuẩn bị tải model…".into() };
     }
     std::thread::spawn(move || {
@@ -330,15 +522,39 @@ pub fn spawn_download_missing(
             }
             on_update();
         };
-
-        if let Err(err) = download_all_missing(&models_dir, &|progress, detail| {
-            set_state(EngineState::Downloading { progress, detail });
-        }) {
-            set_state(EngineState::Error(err));
-        } else {
-            set_state(EngineState::Ready);
-        }
+        let result = job(&|progress, detail| set_state(EngineState::Downloading { progress, detail }));
+        set_state(match result {
+            Ok(()) => EngineState::Ready,
+            Err(err) => EngineState::Error(err),
+        });
     });
+}
+
+fn download_packs(
+    models_dir: &Path,
+    packs: &[ModelPackId],
+    force: bool,
+    on_progress: &dyn Fn(f32, String),
+) -> Result<(), String> {
+    fs::create_dir_all(models_dir).map_err(|e| format!("Không tạo được thư mục models: {e}"))?;
+    let mut base = 0.0;
+    if packs.contains(&ModelPackId::SpeechCore) && !engine_installed(models_dir) {
+        download_sherpa_engine(models_dir, on_progress)?;
+        base = 0.15;
+    }
+    let files = pack_files(load_catalog(models_dir)?, packs);
+    download_files(models_dir, &files, base, 1.0 - base, force, on_progress)?;
+
+    let missing: Vec<&str> = packs.iter().filter(|p| !pack_installed(models_dir, **p)).map(|p| p.name()).collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Vẫn còn thiếu file: {}", missing.join(", ")))
+    }
+}
+
+fn engine_installed(models_dir: &Path) -> bool {
+    resolve_ort_lib_path(models_dir).exists() && resolve_sherpa_c_api_path(models_dir).exists()
 }
 
 fn download_all_missing(
@@ -348,9 +564,7 @@ fn download_all_missing(
     fs::create_dir_all(models_dir).map_err(|e| format!("Không tạo được thư mục models: {e}"))?;
 
     // 1. Download Sherpa ASR Engine & ONNX Runtime shared libraries if missing
-    let ort_path = resolve_ort_lib_path(models_dir);
-    let sherpa_path = resolve_sherpa_c_api_path(models_dir);
-    if !ort_path.exists() || !sherpa_path.exists() {
+    if !engine_installed(models_dir) {
         download_sherpa_engine(models_dir, on_progress)?;
     }
 
@@ -358,8 +572,8 @@ fn download_all_missing(
     let cfg = load_catalog(models_dir)?;
 
     // 3. Direct files (ASR, VAD, tagging), then the offline translation models (~800 MB)
-    download_files(models_dir, &cfg.files, 0.15, 0.15, on_progress)?;
-    download_files(models_dir, &cfg.nmt, 0.30, 0.55, on_progress)?;
+    download_files(models_dir, &cfg.files, 0.15, 0.15, false, on_progress)?;
+    download_files(models_dir, &cfg.nmt, 0.30, 0.55, false, on_progress)?;
 
     // 4. Archives (none since catalog v2)
     for arch in &cfg.archives {
@@ -399,13 +613,14 @@ fn download_all_missing(
     Ok(())
 }
 
-/// Downloads every entry whose file is missing or fails its SHA-256 check. Progress runs from `base` to
+/// Downloads every entry whose file is missing or fails its SHA-256 check, or every entry if `force`. Progress runs from `base` to
 /// `base + span`, weighted by the entries' sizes.
 fn download_files(
     models_dir: &Path,
     entries: &[FileEntry],
     base: f32,
     span: f32,
+    force: bool,
     on_progress: &dyn Fn(f32, String),
 ) -> Result<(), String> {
     let total: u64 = entries.iter().map(|f| f.size.max(1)).sum::<u64>().max(1);
@@ -414,7 +629,7 @@ fn download_files(
     for f in entries {
         let weight = f.size.max(1);
         let dest = models_dir.join(&f.dest);
-        if verify_sha256(&dest, &f.sha256) {
+        if !force && verify_sha256(&dest, &f.sha256) {
             done += weight;
             continue;
         }
@@ -468,7 +683,7 @@ fn download_sherpa_engine(models_dir: &Path, on_progress: &dyn Fn(f32, String)) 
     );
 
     fs::create_dir_all(models_dir).map_err(|e| e.to_string())?;
-    let tmp = models_dir.join("sherpa_engine.tar.bz2.tmp");
+    let tmp = models_dir.join(ENGINE_ARCHIVE_TMP);
     on_progress(0.02, "Đang tải Sherpa Engine & ONNX Runtime (7 MB)...".into());
     download_to_file(url, &tmp, &|frac| {
         on_progress(
@@ -797,6 +1012,247 @@ mod tests {
         assert_eq!(clear_all_models_cache(&models), Ok(0));
         assert!(!models.join("vad").exists());
         assert!(outside.join("a.onnx").exists() && outside.join("a.tmp").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Creates every file `pack` needs (the engine libraries too), one byte each.
+    fn install(dir: &Path, pack: ModelPackId) {
+        let cfg = load_catalog(dir).unwrap();
+        let mut rels: Vec<String> = pack_files(cfg, &[pack]).into_iter().map(|f| f.dest).collect();
+        if pack == ModelPackId::SpeechCore {
+            rels.extend([ort_lib_filename().to_owned(), sherpa_c_api_filename().to_owned()]);
+        }
+        for rel in rels {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+    }
+
+    fn installed(dir: &Path) -> Vec<ModelPackId> {
+        inspect_model_packs(dir).into_iter().filter(|p| p.installed).map(|p| p.id).collect()
+    }
+
+    #[test]
+    fn every_catalog_file_belongs_to_exactly_one_pack() {
+        let cfg: ModelsConfig = serde_json::from_str(MODELS_JSON_DEFAULT).unwrap();
+        for f in cfg.files.iter().chain(&cfg.nmt) {
+            let owners: Vec<_> = ModelPackId::ALL.into_iter().filter(|p| p.owns(&f.dest)).collect();
+            assert_eq!(owners.len(), 1, "{} belongs to {owners:?}", f.dest);
+        }
+        assert!(ModelPackId::SpeechCore.owns("tagging/model.int8.onnx"));
+        assert!(ModelPackId::NmtEnVi.owns("nmt/envit5/meta.json"));
+        assert!(!ModelPackId::NmtEnVi.owns("nmt/envit5-large/meta.json"), "whole folder names only");
+    }
+
+    #[test]
+    fn inspect_model_packs_reports_sizes_and_what_is_installed() {
+        let dir = empty_dir("packs");
+        let packs = inspect_model_packs(&dir);
+        assert_eq!(packs.iter().map(|p| p.id).collect::<Vec<_>>(), ModelPackId::ALL);
+        assert!(packs.iter().all(|p| !p.installed && p.disk_bytes == 0 && p.quantization == "int8"));
+        assert_eq!(packs[0].expected_bytes, 239233841 + 315894 + 643854 + 6133417 + 14675);
+        assert_eq!(packs[1].expected_bytes, 2143 + 124127916 + 191560982 + 1102207);
+
+        install(&dir, ModelPackId::NmtEnVi);
+        fs::write(dir.join("nmt/envit5/decoder_model_merged.tmp"), [0; 50]).unwrap();
+        fs::write(dir.join("nmt/envit5/x.onnx.part"), [0; 50]).unwrap();
+        let en = inspect_model_packs(&dir).remove(1);
+        assert!(en.installed);
+        assert_eq!(en.disk_bytes, 4, "partial downloads are not counted");
+
+        fs::remove_file(dir.join("nmt/envit5/meta.json")).unwrap();
+        assert!(installed(&dir).is_empty(), "one missing file is enough");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_speech_pack_needs_the_engine_libraries() {
+        let dir = empty_dir("engine");
+        install(&dir, ModelPackId::SpeechCore);
+        assert_eq!(installed(&dir), [ModelPackId::SpeechCore]);
+        fs::remove_file(dir.join(sherpa_c_api_filename())).unwrap();
+        assert!(installed(&dir).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_catalog_without_a_pack_does_not_count_it_as_installed() {
+        let dir = empty_dir("old-catalog");
+        fs::write(dir.join("models.json"), r#"{"files": [], "nmt": []}"#).unwrap();
+        assert!(!installed(&dir).contains(&ModelPackId::NmtJaEn));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_pack_keeps_the_other_packs_and_the_engine() {
+        for pack in ModelPackId::ALL {
+            let dir = empty_dir("delete-pack");
+            for p in ModelPackId::ALL {
+                install(&dir, p);
+                fs::write(dir.join(p.dirs()[0]).join("rest.part"), b"xx").unwrap();
+                fs::write(dir.join(p.dirs()[0]).join("rest.tmp"), b"xx").unwrap();
+            }
+            fs::write(dir.join("models.json"), MODELS_JSON_DEFAULT).unwrap();
+            fs::write(dir.join("config.json"), b"{}").unwrap();
+            fs::write(dir.join(ENGINE_ARCHIVE_TMP), b"xxx").unwrap();
+            let files = inspect_model_packs(&dir).into_iter().find(|p| p.id == pack).unwrap().disk_bytes;
+            let archive = if pack == ModelPackId::SpeechCore { 3 } else { 0 };
+
+            assert_eq!(delete_model_pack(&dir, pack), Ok(files + 4 + archive));
+
+            let others: Vec<_> = ModelPackId::ALL.into_iter().filter(|p| *p != pack).collect();
+            assert_eq!(installed(&dir), others);
+            assert!(pack.dirs().iter().all(|d| !dir.join(d).exists()));
+            for p in others {
+                assert!(dir.join(p.dirs()[0]).join("rest.part").exists(), "{p:?} lost its partial download");
+            }
+            for rel in ["models.json", "config.json", ort_lib_filename(), sherpa_c_api_filename()] {
+                assert!(dir.join(rel).exists(), "{rel} was deleted");
+            }
+            assert_eq!(dir.join(ENGINE_ARCHIVE_TMP).exists(), archive == 0);
+            assert_eq!(delete_model_pack(&dir, pack), Ok(0), "again");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_pack_never_follows_links_out_of_the_models_folder() {
+        let dir = empty_dir("pack-link");
+        let (models, outside) = (dir.join("models"), dir.join("outside"));
+        fs::create_dir_all(outside.join("envit5")).unwrap();
+        fs::create_dir_all(&models).unwrap();
+        fs::write(outside.join("envit5/a.onnx"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, models.join("nmt")).unwrap();
+        assert!(delete_model_pack(&models, ModelPackId::NmtEnVi).is_err());
+        assert!(outside.join("envit5/a.onnx").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_needs_only_the_packs_of_its_source_language() {
+        use ModelPackId::*;
+        let dir = empty_dir("mode");
+        assert_eq!(missing_packs(&dir, SourceMode::Zh), [SpeechCore, NmtZhVi]);
+        assert_eq!(missing_packs(&dir, SourceMode::En), [SpeechCore, NmtEnVi]);
+        // Japanese is translated through English.
+        assert_eq!(missing_packs(&dir, SourceMode::Ja), [SpeechCore, NmtJaEn, NmtEnVi]);
+        assert_eq!(missing_packs(&dir, SourceMode::Auto), [SpeechCore, NmtEnVi, NmtZhVi]);
+
+        install(&dir, SpeechCore);
+        install(&dir, NmtJaEn);
+        assert_eq!(missing_packs(&dir, SourceMode::Auto), [NmtEnVi, NmtZhVi], "ja-en alone gives no Vietnamese");
+        install(&dir, NmtZhVi);
+        assert!(missing_packs(&dir, SourceMode::Auto).is_empty(), "one language is enough for Auto");
+        assert!(missing_packs(&dir, SourceMode::Zh).is_empty());
+        assert_eq!(missing_packs(&dir, SourceMode::Ja), [NmtEnVi]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_run_downloads_everything_and_later_only_what_is_needed() {
+        use ModelPackId::*;
+        let dir = empty_dir("first-run");
+        assert_eq!(packs_to_download(&dir, SourceMode::Zh), ModelPackId::ALL);
+        install(&dir, SpeechCore);
+        assert_eq!(packs_to_download(&dir, SourceMode::Zh), [NmtZhVi]);
+        install(&dir, NmtZhVi);
+        assert!(packs_to_download(&dir, SourceMode::Zh).is_empty(), "deleted packs stay deleted");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Serves `body` for every request on a local port, and counts the requests.
+    fn serve(body: &'static [u8]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = hits.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
+            }
+        });
+        (url, hits)
+    }
+
+    /// A catalog with one file ("new", from `url`) in each of the en-vi and zh-vi packs.
+    fn write_catalog(dir: &Path, url: &str) {
+        let sha: String = Sha256::digest(b"new").iter().map(|b| format!("{b:02x}")).collect();
+        let entry = |dest: &str| format!(r#"{{"id":"{dest}","url":"{url}/{dest}","sha256":"{sha}","dest":"{dest}","size":3}}"#);
+        let nmt = [entry("nmt/envit5/m.onnx"), entry("nmt/hachimi-zh-vi/m.onnx")].join(",");
+        fs::write(dir.join("models.json"), format!(r#"{{"files":[],"nmt":[{nmt}]}}"#)).unwrap();
+    }
+
+    fn wait_for_download(state: &Mutex<EngineState>) -> EngineState {
+        for _ in 0..1000 {
+            let now = state.lock().unwrap().clone();
+            if !matches!(now, EngineState::Downloading { .. }) {
+                return now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the download did not end");
+    }
+
+    #[test]
+    fn downloading_a_pack_fetches_only_that_pack() {
+        let dir = empty_dir("download-pack");
+        let (url, hits) = serve(b"new");
+        write_catalog(&dir, &url);
+        let state = Arc::new(Mutex::new(EngineState::Checking));
+        spawn_download_pack(dir.clone(), ModelPackId::NmtEnVi, state.clone(), || {});
+        assert!(!matches!(*state.lock().unwrap(), EngineState::Checking), "busy at once");
+        assert_eq!(wait_for_download(&state), EngineState::Ready);
+        assert_eq!(fs::read(dir.join("nmt/envit5/m.onnx")).unwrap(), b"new");
+        assert!(!dir.join("nmt/hachimi-zh-vi").exists());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // The file is already good: only a forced download fetches it again.
+        spawn_download_pack(dir.clone(), ModelPackId::NmtEnVi, state.clone(), || {});
+        assert_eq!(wait_for_download(&state), EngineState::Ready);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        force_redownload_pack(dir.clone(), ModelPackId::NmtEnVi, state.clone(), || {});
+        assert_eq!(wait_for_download(&state), EngineState::Ready);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_redownload_keeps_the_installed_files() {
+        let dir = empty_dir("redownload-fails");
+        let (url, _) = serve(b"not what the catalog says");
+        write_catalog(&dir, &url);
+        fs::create_dir_all(dir.join("nmt/envit5")).unwrap();
+        fs::write(dir.join("nmt/envit5/m.onnx"), b"old").unwrap();
+        let state = Arc::new(Mutex::new(EngineState::Ready));
+        force_redownload_pack(dir.clone(), ModelPackId::NmtEnVi, state.clone(), || {});
+        assert!(matches!(wait_for_download(&state), EngineState::Error(_)));
+        assert_eq!(fs::read(dir.join("nmt/envit5/m.onnx")).unwrap(), b"old");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_download_does_not_start_while_one_runs() {
+        let dir = empty_dir("second-download");
+        let (url, hits) = serve(b"new");
+        write_catalog(&dir, &url);
+        let running = EngineState::Downloading { progress: 0.5, detail: "first".into() };
+        let state = Arc::new(Mutex::new(running.clone()));
+        spawn_download_pack(dir.clone(), ModelPackId::NmtEnVi, state.clone(), || {});
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(*state.lock().unwrap(), running);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
