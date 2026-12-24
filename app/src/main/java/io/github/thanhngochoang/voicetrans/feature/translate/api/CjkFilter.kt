@@ -24,6 +24,9 @@ object CjkFilter {
         UnicodeBlock.CJK_COMPATIBILITY,
         UnicodeBlock.CJK_COMPATIBILITY_FORMS,
         UnicodeBlock.HALFWIDTH_AND_FULLWIDTH_FORMS,
+        UnicodeBlock.HIRAGANA,
+        UnicodeBlock.KATAKANA,
+        UnicodeBlock.KATAKANA_PHONETIC_EXTENSIONS,
     )
 
     fun isCjkCodePoint(cp: Int): Boolean {
@@ -214,15 +217,15 @@ object CjkFilter {
     }
 
     /**
-     * Purges all Chinese characters, Chinese brackets, annotations, and Chinese punctuation
-     * from translated output. Ensures output contains ZERO Chinese characters.
+     * Purges all Chinese characters, Japanese Kana, Chinese brackets, annotations, and Chinese punctuation
+     * from translated output. Ensures output contains ZERO Chinese or Japanese characters.
      */
     fun purgeCjk(text: String): String {
         if (text.isBlank()) return ""
 
         // Step 1: Remove parenthesized / bracketed annotations containing CJK characters FIRST
         // e.g. "đại nhân (大人)" -> "đại nhân"
-        var s = text.replace(Regex("""[\(（\[【《「『〔〖〘][^\)）\]】》」』〕〗〙]*\p{IsHan}[^\)）\]】》」』〕〗〙]*[\)）\]】》」』〕〗〙]"""), " ")
+        var s = text.replace(Regex("""[\(（\[【《「『〔〖〘][^\)）\]】》」』〕〗〙]*[\p{IsHan}\p{IsHiragana}\p{IsKatakana}][^\)）\]】》」』〕〗〙]*[\)）\]】》」』〕〗〙]"""), " ")
 
         // Step 2: Normalize fullwidth punctuation to Latin equivalents
         s = s.replace('，', ',')

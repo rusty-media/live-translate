@@ -49,6 +49,8 @@ uniffi::setup_scaffolding!();
 pub enum FfiSourceLang {
     En,
     Zh,
+    /// Translated through English: its state is the ja-en engine's, and it also uses the `En` engine.
+    Ja,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -110,6 +112,7 @@ impl From<FfiSourceLang> for SourceLang {
         match lang {
             FfiSourceLang::En => SourceLang::En,
             FfiSourceLang::Zh => SourceLang::Zh,
+            FfiSourceLang::Ja => SourceLang::Ja,
         }
     }
 }
@@ -119,6 +122,7 @@ impl From<SourceLang> for FfiSourceLang {
         match lang {
             SourceLang::En => FfiSourceLang::En,
             SourceLang::Zh => FfiSourceLang::Zh,
+            SourceLang::Ja => FfiSourceLang::Ja,
         }
     }
 }
@@ -191,8 +195,8 @@ enum Event {
     Stop,
 }
 
-/// Lazy per-language offline translator (English → envit5, Chinese → HachimiMT). Blocking calls: run
-/// `translate` off the main thread. See the module docs for the listener and panic guarantees.
+/// Lazy per-language offline translator (English → envit5, Chinese → HachimiMT, Japanese → OPUS-MT ja-en then envit5).
+/// Blocking calls: run `translate` off the main thread. See the module docs for the listener and panic guarantees.
 #[derive(uniffi::Object)]
 pub struct FfiTranslator {
     inner: Arc<NmtTranslator>,
@@ -201,8 +205,8 @@ pub struct FfiTranslator {
 
 #[uniffi::export]
 impl FfiTranslator {
-    /// Creates the translator for the models under `models_dir` (which holds `nmt/envit5` and
-    /// `nmt/hachimi-zh-vi`). Loads nothing; an engine is released `idle_unload_ms` after its last use.
+    /// Creates the translator for the models under `models_dir` (which holds `nmt/envit5`,
+    /// `nmt/hachimi-zh-vi` and `nmt/opus-mt-ja-en`). Loads nothing; an engine is released `idle_unload_ms` after its last use.
     /// Fails with `Runtime` unless [`init_runtime`] succeeded first.
     #[uniffi::constructor]
     pub fn new(
@@ -232,12 +236,12 @@ impl FfiTranslator {
         })
     }
 
-    /// Loads `lang`'s engine in the background. Returns at once.
+    /// Loads the engines `lang` needs in the background. Returns at once.
     pub fn preload(&self, lang: FfiSourceLang) {
         guarded_unit(|| self.inner.preload(lang.into()));
     }
 
-    /// Releases every engine except `lang`'s, in the background. Returns at once.
+    /// Releases every engine `lang` does not need, in the background. Returns at once.
     pub fn retain_only(&self, lang: FfiSourceLang) {
         guarded_unit(|| self.inner.retain_only(lang.into()));
     }
@@ -247,7 +251,7 @@ impl FfiTranslator {
         guarded_unit(|| self.inner.trim_memory());
     }
 
-    /// Waits for a running translation, releases both engines and stops the background threads. Later
+    /// Waits for a running translation, releases every engine and stops the background threads. Later
     /// `translate` calls fail with `Closed`. Idempotent; dropping the object closes it too.
     ///
     /// Kotlin name `shutdown()`: every generated Kotlin object already has `close()` (`AutoCloseable`, frees

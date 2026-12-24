@@ -1,7 +1,7 @@
 {
   "version": 1,
   "sherpaOnnxRelease": "v2.0.1",
-  "nmt": "Generated locally by scripts/export-nmt.py (envit5 int8 and HachimiMT zh-vi int8, then pre-optimized for ONNX Runtime 1.28 by scripts/build-models.sh)",
+  "nmt": "Generated locally by scripts/export-nmt.py (envit5 int8, HachimiMT zh-vi int8 and OPUS-MT ja-en int8, then pre-optimized for ONNX Runtime 1.28 by scripts/build-models.sh)",
   "archives": [
     {
       "id": "asr-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17",

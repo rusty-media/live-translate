@@ -66,8 +66,8 @@ fn shared_wake(on_wake: impl Fn() + Send + 'static) -> Wake {
 }
 
 /// Whether the sentence being spoken has grown enough since the last draft to translate it again (same rule
-/// as Android's `DraftPolicy`): English from 3 words, then every 2 more; Chinese from 4 characters, then
-/// every 3 more.
+/// as Android's `DraftPolicy`): English from 3 words, then every 2 more; Chinese and Japanese from 4
+/// characters, then every 3 more.
 pub fn should_draft(text: &str, last_drafted: Option<&str>, lang: SourceLang) -> bool {
     let text = text.trim();
     if text.is_empty() {
@@ -75,11 +75,11 @@ pub fn should_draft(text: &str, last_drafted: Option<&str>, lang: SourceLang) ->
     }
     let size = |t: &str| match lang {
         SourceLang::En => t.split_whitespace().count(),
-        SourceLang::Zh => t.chars().filter(|c| !c.is_whitespace()).count(),
+        SourceLang::Zh | SourceLang::Ja => t.chars().filter(|c| !c.is_whitespace()).count(),
     };
     let (first, step) = match lang {
         SourceLang::En => (3, 2),
-        SourceLang::Zh => (4, 3),
+        SourceLang::Zh | SourceLang::Ja => (4, 3),
     };
     match last_drafted {
         None => size(text) >= first,
@@ -179,18 +179,19 @@ fn lang_index(lang: SourceLang) -> usize {
     match lang {
         SourceLang::En => 0,
         SourceLang::Zh => 1,
+        SourceLang::Ja => 2,
     }
 }
 
 /// Forwards model loading to the UI as [`PipelineEvent::LoadingModel`]. It only records the state, sends an
 /// event and wakes the UI: the translator calls it with a language lock held.
 fn loading_listener(events: Sender<PipelineEvent>, on_wake: Wake) -> StateListener {
-    let loading = Mutex::new([false; 2]);
+    let loading = Mutex::new([false; 3]);
     Arc::new(move |lang, state| {
         let now = {
             let mut loading = loading.lock().unwrap_or_else(PoisonError::into_inner);
             loading[lang_index(lang)] = state == LangEngineState::Loading;
-            [SourceLang::Zh, SourceLang::En]
+            [SourceLang::Zh, SourceLang::Ja, SourceLang::En]
                 .into_iter()
                 .find(|&l| loading[lang_index(l)])
         };
@@ -410,6 +411,7 @@ fn asr_language(lang: SourceLang) -> &'static str {
     match lang {
         SourceLang::En => "en",
         SourceLang::Zh => "zh",
+        SourceLang::Ja => "ja",
     }
 }
 
@@ -600,6 +602,8 @@ mod tests {
         assert!(!should_draft("今天天气很好", Some("今天天气"), SourceLang::Zh));
         assert!(should_draft("今天天气非常好", Some("今天天气"), SourceLang::Zh));
         assert!(!should_draft("   ", None, SourceLang::Zh));
+        assert!(!should_draft("今日は", None, SourceLang::Ja));
+        assert!(should_draft("今日はい", None, SourceLang::Ja));
     }
 
     fn recv_draft(rx: &std_mpsc::Receiver<PipelineEvent>) -> String {

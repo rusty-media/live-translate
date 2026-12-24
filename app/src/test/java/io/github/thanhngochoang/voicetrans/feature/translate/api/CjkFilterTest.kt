@@ -47,4 +47,11 @@ class CjkFilterTest {
         assertEquals("Xin chào, bạn có khoẻ không?", output.replace(" ,", ",").replace(",b", ", b"))
         assertFalse(CjkFilter.hasCjk(output))
     }
+
+    @Test fun kana_isFilteredLikeHanzi() {
+        assertTrue(CjkFilter.hasCjk("はい"))
+        assertTrue(CjkFilter.hasCjk("コーヒー"))
+        assertEquals("cà phê", CjkFilter.purgeCjk("cà phê (コーヒー)"))
+        assertEquals("Xin chào", CjkFilter.purgeCjk("Xin chào さん"))
+    }
 }

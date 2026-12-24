@@ -32,11 +32,14 @@ fun formatClock(ms: Long): String = "%d:%02d".format(ms / 60_000, ms / 1_000 % 6
 fun formatWallClock(epochMs: Long, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): String =
     java.time.Instant.ofEpochMilli(epochMs).atZone(zone).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
 
-/** "Translating…", or "Loading the English/Chinese model…" while that language's model loads. */
+/** "Translating…", or "Loading the English/Chinese/Japanese model…" while that language's model loads. */
 fun pendingText(lang: SourceLang, loadingModel: SourceLang?): Int = when {
     loadingModel != lang -> R.string.translating_placeholder
-    lang == SourceLang.EN -> R.string.loading_model_en
-    else -> R.string.loading_model_zh
+    else -> when (lang) {
+        SourceLang.EN -> R.string.loading_model_en
+        SourceLang.ZH -> R.string.loading_model_zh
+        SourceLang.JA -> R.string.loading_model_ja
+    }
 }
 
 @Composable
@@ -49,8 +52,12 @@ fun UtteranceCard(u: Utterance, subtitleSizeSp: Int, compact: Boolean = false, l
         )
         return
     }
-    val badge = if (u.sourceLang == SourceLang.EN) "EN" else "ZH"
-    val sourceName = stringResource(if (u.sourceLang == SourceLang.EN) R.string.source_en else R.string.source_zh)
+    val (badge, sourceNameRes) = when (u.sourceLang) {
+        SourceLang.EN -> "EN" to R.string.source_en
+        SourceLang.ZH -> "ZH" to R.string.source_zh
+        SourceLang.JA -> "JA" to R.string.source_ja
+    }
+    val sourceName = stringResource(sourceNameRes)
     val sameLanguage = u.translation != null && u.translation == u.source
     val shownSource = displayCase(u.source, u.sourceLang)
     val description = stringResource(R.string.card_desc, sourceName, shownSource, u.translation ?: "")

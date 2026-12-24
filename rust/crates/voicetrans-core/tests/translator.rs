@@ -16,7 +16,7 @@ use voicetrans_core::nmt::translator::{
 };
 use voicetrans_core::nmt::{TextEngine, TranslateMode};
 use voicetrans_core::translate::SourceLang;
-use voicetrans_core::translate::SourceLang::{En, Zh};
+use voicetrans_core::translate::SourceLang::{En, Ja, Zh};
 
 const IDLE: Duration = Duration::from_millis(50);
 const LONG: Duration = Duration::from_secs(600);
@@ -28,18 +28,19 @@ fn i(lang: SourceLang) -> usize {
     match lang {
         En => 0,
         Zh => 1,
+        Ja => 2,
     }
 }
 
 /// Fake engine factory: counts loads, drops (= releases) and translations per language.
 #[derive(Default)]
 struct Engines {
-    loads: [AtomicUsize; 2],
-    drops: [AtomicUsize; 2],
+    loads: [AtomicUsize; 3],
+    drops: [AtomicUsize; 3],
     translations: AtomicUsize,
     last_mode: Mutex<Option<TranslateMode>>,
-    fail_first: [bool; 2],
-    failed: [AtomicBool; 2],
+    fail_first: [bool; 3],
+    failed: [AtomicBool; 3],
     load_delay: Duration,
     /// Runs at the start of every `translate`.
     hook: Option<Hook>,
@@ -497,4 +498,90 @@ fn dropping_the_translator_frees_it_and_its_engines() {
 
     assert_eq!(engines.drops(En), 1);
     assert_eq!(Arc::strong_count(&engines), 1);
+}
+
+#[test]
+fn japanese_goes_through_english() {
+    let engines = Engines::new();
+    let t = NmtTranslator::new(engines.loader(), LONG, None);
+
+    assert_eq!(
+        t.translate("こんにちは", Ja, TranslateMode::Draft).unwrap(),
+        "EN:JA:こんにちは"
+    );
+
+    assert_eq!(
+        *engines.last_mode.lock().unwrap(),
+        Some(TranslateMode::Draft)
+    );
+    assert_eq!(engines.translations.load(Ordering::SeqCst), 2);
+    assert_eq!((engines.loads(Ja), engines.loads(En), engines.loads(Zh)), (1, 1, 0));
+    assert_eq!(t.state(Ja), LangEngineState::Ready);
+    assert_eq!(t.state(En), LangEngineState::Ready);
+}
+
+#[test]
+fn blank_english_from_japanese_skips_the_english_engine() {
+    struct Blank;
+    impl TextEngine for Blank {
+        fn translate(&mut self, _: &str, _: TranslateMode) -> Result<String, CoreError> {
+            Ok(" ".into())
+        }
+    }
+    let loader: EngineLoader = Arc::new(|lang| {
+        assert_eq!(lang, Ja);
+        Ok(Box::new(Blank) as Box<dyn TextEngine>)
+    });
+    let t = NmtTranslator::new(loader, LONG, None);
+
+    assert_eq!(t.translate("。", Ja, TranslateMode::Final).unwrap(), "");
+    assert_eq!(t.state(En), LangEngineState::Unloaded);
+}
+
+#[test]
+fn preload_japanese_loads_both_steps() {
+    let engines = Engines::new();
+    let (listener, rx) = channel_listener();
+    let t = NmtTranslator::new(engines.loader(), LONG, Some(listener));
+
+    t.preload(Ja);
+    await_state(&rx, Ja, LangEngineState::Ready);
+    await_state(&rx, En, LangEngineState::Ready);
+    assert_eq!(engines.loads(Zh), 0);
+
+    // Chinese needs neither step: both go, and the next Japanese sentence reloads both.
+    t.retain_only(Zh);
+    await_state(&rx, Ja, LangEngineState::Unloaded);
+    t.translate("a", Ja, TranslateMode::Final).unwrap();
+    assert_eq!((engines.loads(Ja), engines.loads(En)), (2, 2));
+}
+
+#[test]
+fn retain_only_japanese_keeps_english() {
+    let engines = Engines::new();
+    let (listener, rx) = channel_listener();
+    let t = NmtTranslator::new(engines.loader(), LONG, Some(listener));
+    t.translate("a", Ja, TranslateMode::Final).unwrap();
+    t.translate("b", Zh, TranslateMode::Final).unwrap();
+
+    t.retain_only(Ja);
+    await_state(&rx, Zh, LangEngineState::Unloaded);
+    assert_eq!((engines.drops(Ja), engines.drops(En)), (0, 0));
+
+    t.retain_only(En);
+    await_state(&rx, Ja, LangEngineState::Unloaded);
+    assert_eq!(engines.drops(En), 0);
+    assert_eq!(t.state(En), LangEngineState::Ready);
+}
+
+#[test]
+fn missing_japanese_model_fails_the_sentence_without_loading_english() {
+    let mut engines = Engines::default();
+    engines.fail_first[i(Ja)] = true;
+    let engines = Arc::new(engines);
+    let t = NmtTranslator::new(engines.loader(), LONG, None);
+
+    let err = t.translate("一", Ja, TranslateMode::Final).unwrap_err();
+    assert!(err.to_string().contains("missing JA model"), "{err}");
+    assert_eq!(engines.loads(En), 0);
 }

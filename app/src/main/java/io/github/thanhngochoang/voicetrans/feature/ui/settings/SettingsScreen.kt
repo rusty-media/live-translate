@@ -21,6 +21,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
@@ -99,27 +100,29 @@ internal fun LinkRow(title: String, value: String? = null, onClick: () -> Unit, 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun <T> Segmented(options: List<Pair<T, String>>, selected: T, tagPrefix: String, enabled: Boolean = true, onSelect: (T) -> Unit, modifier: Modifier = Modifier) {
+internal fun <T> Segmented(options: List<Pair<T, String>>, selected: T, tagPrefix: String, enabled: Boolean = true, onSelect: (T) -> Unit, modifier: Modifier = Modifier, dense: Boolean = false) {
     SingleChoiceSegmentedButtonRow(modifier.fillMaxWidth()) {
         options.forEachIndexed { i, (value, label) ->
             SegmentedButton(
                 selected = value == selected, onClick = { onSelect(value) }, enabled = enabled,
                 shape = SegmentedButtonDefaults.itemShape(i, options.size),
                 modifier = Modifier.heightIn(min = 48.dp).testTag("${tagPrefix}_$value"),
-            ) { Text(label, maxLines = 1) }
+                // Four options leave no room for the check mark on a phone; the fill still shows the selection.
+                icon = { if (!dense) SegmentedButtonDefaults.Icon(value == selected) },
+            ) { Text(label, maxLines = 1, style = if (dense) MaterialTheme.typography.labelMedium else LocalTextStyle.current) }
         }
     }
 }
 
-/** Auto / English / Chinese. A fixed language loads only that translation model (less memory). */
+/** Auto / English / Chinese / Japanese. A fixed language loads only the models it needs (less memory). */
 @Composable
 internal fun SourceModeSelector(selected: SourceMode, onSelect: (SourceMode) -> Unit, modifier: Modifier = Modifier) {
     Segmented(
         listOf(
             SourceMode.AUTO to stringResource(R.string.source_mode_auto), SourceMode.EN to stringResource(R.string.source_mode_en),
-            SourceMode.ZH to stringResource(R.string.source_mode_zh),
+            SourceMode.ZH to stringResource(R.string.source_mode_zh), SourceMode.JA to stringResource(R.string.source_mode_ja),
         ),
-        selected, "source", onSelect = onSelect, modifier = modifier,
+        selected, "source", onSelect = onSelect, modifier = modifier, dense = true,
     )
 }
 

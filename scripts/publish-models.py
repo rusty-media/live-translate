@@ -40,16 +40,23 @@ NMT = [
     "nmt/hachimi-zh-vi/source.spm",
     "nmt/hachimi-zh-vi/target.spm",
     "nmt/hachimi-zh-vi/vocab.json",
+    "nmt/opus-mt-ja-en/meta.json",
+    "nmt/opus-mt-ja-en/encoder_model.onnx",
+    "nmt/opus-mt-ja-en/decoder_model_merged.onnx",
+    "nmt/opus-mt-ja-en/source.spm",
+    "nmt/opus-mt-ja-en/target.spm",
+    "nmt/opus-mt-ja-en/vocab.json",
 ]
 
 SOURCES = """\
 | Files | Source | Licence |
 |---|---|---|
-| `asr-sv.*` | SenseVoice Small zh-en-ja-ko-yue 2024-07-17 int8 (k2-fsa/sherpa-onnx `asr-models`), used for English and Chinese | FunASR model licence (see the upstream model card) |
+| `asr-sv.*` | SenseVoice Small zh-en-ja-ko-yue 2024-07-17 int8 (k2-fsa/sherpa-onnx `asr-models`), used for English, Chinese and Japanese | FunASR model licence (see the upstream model card) |
 | `vad.silero_vad.onnx` | Silero VAD (k2-fsa/sherpa-onnx `asr-models`) | MIT |
 | `tagging.*` | CED tiny audio tagging 2024-04-19 (k2-fsa/sherpa-onnx `audio-tagging-models`), int8 | Apache-2.0 |
 | `nmt.envit5.*` | VietAI/envit5-translation (T5 base) exported to ONNX, int8 dynamic quantization, graph pre-optimized for ONNX Runtime 1.28 | OpenRAIL |
 | `nmt.hachimi-zh-vi.*` | ngocdang83/HachimiMT-60-zh-vi (Marian) exported to ONNX, int8 dynamic quantization, graph pre-optimized for ONNX Runtime 1.28 | CC-BY-4.0 |
+| `nmt.opus-mt-ja-en.*` | Helsinki-NLP/opus-mt-ja-en (Marian) exported to ONNX, int8 dynamic quantization, graph pre-optimized for ONNX Runtime 1.28 | Apache-2.0 |
 """
 
 
@@ -107,7 +114,7 @@ def main() -> None:
     total = sum(e["size"] for e in catalog["files"] + catalog["nmt"]) / (1 << 20)
     NOTES.write_text(
         "Models for VoiceTrans VI (thanhngochoang/live-translate): speech recognition, voice activity detection, "
-        "audio tagging and English/Chinese to Vietnamese translation. The apps download these files on first run and "
+        "audio tagging and English/Chinese/Japanese to Vietnamese translation. The apps download these files on first run and "
         "verify the SHA-256 below. An asset named `a.b.c` is stored by the app as `a/b/c`.\n\n"
         f"Total: {total:.0f} MB.\n\n"
         "| Asset | Size | SHA-256 |\n|---|---|---|\n" + rows + "\n\n" + SOURCES,

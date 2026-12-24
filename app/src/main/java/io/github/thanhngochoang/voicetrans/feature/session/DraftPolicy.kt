@@ -16,7 +16,7 @@ fun shouldDraft(text: String, lastDraftedText: String?, lang: SourceLang): Boole
                 words.size - lastWords.size >= 2
             }
         }
-        SourceLang.ZH -> {
+        SourceLang.ZH, SourceLang.JA -> {
             val chars = trimmed.filter { !it.isWhitespace() }
             if (lastDraftedText == null) {
                 chars.length >= 4

@@ -5,7 +5,7 @@
     <!-- Task 7: session notification, exit reasons, consent, tile -->
     <string name="notif_channel_name">Translation session</string>
     <string name="notif_channel_desc">Shows translated subtitles while the app runs in the background</string>
-    <string name="notif_title_running">Translating EN/ZH → %1$s</string>
+    <string name="notif_title_running">Translating EN/ZH/JA → %1$s</string>
     <string name="notif_waiting">Listening to audio on this phone…</string>
     <string name="notif_music">♪ Playing music</string>
     <string name="notif_action_stop">Stop</string>
@@ -82,7 +82,7 @@
     <string name="dismiss">Dismiss</string>
     <string name="background_warning">Background running is not fully allowed; the app may be stopped when the screen is off.</string>
     <string name="action_fix">Fix</string>
-    <string name="live_empty">Tap Start listening, then open an English or Chinese video on this phone. Translated subtitles appear right over the video.</string>
+    <string name="live_empty">Tap Start listening, then open an English, Chinese or Japanese video on this phone. Translated subtitles appear right over the video.</string>
     <string name="translating_placeholder">Translating…</string>
     <string name="music_row">♪ Music · %1$s</string>
     <string name="action_stop">Stop</string>
@@ -92,8 +92,9 @@
     <string name="consent_explainer_body">Android will ask for permission to “record or cast your screen”. Choose Entire screen, then Start. VoiceTrans only uses the audio to translate: it does not record video, store anything or send anything anywhere. The screen-sharing icon shows in the status bar while translating.</string>
     <string name="source_en">English</string>
     <string name="source_zh">Chinese</string>
+    <string name="source_ja">Japanese</string>
     <string name="card_desc">%1$s: %2$s. Translation: %3$s</string>
-    <string name="target_chip">EN/ZH → %1$s</string>
+    <string name="target_chip">EN/ZH/JA → %1$s</string>
     <string name="settings_language_header">Language</string>
     <string name="settings_app_language">App language</string>
     <string name="language_system">System</string>
@@ -101,12 +102,14 @@
     <string name="language_en">English</string>
     <string name="settings_translate_to">Translate to</string>
     <string name="settings_source_language">Source language</string>
-    <string name="settings_source_helper">Pick one language and the app loads only that translation model, which saves memory. Speech recognition supports English and Chinese only.</string>
+    <string name="settings_source_helper">Pick one language and the app loads only that translation model, which saves memory. Speech recognition supports English, Chinese and Japanese. Japanese is translated through English.</string>
     <string name="source_mode_auto">Auto</string>
     <string name="source_mode_en">English</string>
     <string name="source_mode_zh">Chinese</string>
+    <string name="source_mode_ja">Japanese</string>
     <string name="loading_model_en">Loading the English model…</string>
     <string name="loading_model_zh">Loading the Chinese model…</string>
+    <string name="loading_model_ja">Loading the Japanese model…</string>
     <string name="settings_packs_header">Downloaded language packs</string>
     <string name="in_use">In use</string>
     <string name="delete_pack_desc">Delete pack %1$s</string>

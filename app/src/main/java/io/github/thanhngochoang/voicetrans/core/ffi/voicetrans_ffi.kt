@@ -1027,13 +1027,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_voicetrans_ffi_checksum_method_ffisegmenter_reset() != 46567.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_voicetrans_ffi_checksum_method_ffitranslator_preload() != 47287.toShort()) {
+    if (lib.uniffi_voicetrans_ffi_checksum_method_ffitranslator_preload() != 25648.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_voicetrans_ffi_checksum_method_ffitranslator_retain_only() != 60079.toShort()) {
+    if (lib.uniffi_voicetrans_ffi_checksum_method_ffitranslator_retain_only() != 2542.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_voicetrans_ffi_checksum_method_ffitranslator_shutdown() != 23399.toShort()) {
+    if (lib.uniffi_voicetrans_ffi_checksum_method_ffitranslator_shutdown() != 52875.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_voicetrans_ffi_checksum_method_ffitranslator_translate() != 1548.toShort()) {
@@ -1045,7 +1045,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_voicetrans_ffi_checksum_constructor_ffisegmenter_new() != 44694.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_voicetrans_ffi_checksum_constructor_ffitranslator_new() != 29001.toShort()) {
+    if (lib.uniffi_voicetrans_ffi_checksum_constructor_ffitranslator_new() != 27988.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_voicetrans_ffi_checksum_method_enginestatelistener_on_state() != 33720.toShort()) {
@@ -1756,23 +1756,23 @@ public object FfiConverterTypeFfiSegmenter: FfiConverter<FfiSegmenter, Pointer> 
 
 
 /**
- * Lazy per-language offline translator (English → envit5, Chinese → HachimiMT). Blocking calls: run
- * `translate` off the main thread. See the module docs for the listener and panic guarantees.
+ * Lazy per-language offline translator (English → envit5, Chinese → HachimiMT, Japanese → OPUS-MT ja-en then envit5).
+ * Blocking calls: run `translate` off the main thread. See the module docs for the listener and panic guarantees.
  */
 public interface FfiTranslatorInterface {
     
     /**
-     * Loads `lang`'s engine in the background. Returns at once.
+     * Loads the engines `lang` needs in the background. Returns at once.
      */
     fun `preload`(`lang`: FfiSourceLang)
     
     /**
-     * Releases every engine except `lang`'s, in the background. Returns at once.
+     * Releases every engine `lang` does not need, in the background. Returns at once.
      */
     fun `retainOnly`(`lang`: FfiSourceLang)
     
     /**
-     * Waits for a running translation, releases both engines and stops the background threads. Later
+     * Waits for a running translation, releases every engine and stops the background threads. Later
      * `translate` calls fail with `Closed`. Idempotent; dropping the object closes it too.
      *
      * Kotlin name `shutdown()`: every generated Kotlin object already has `close()` (`AutoCloseable`, frees
@@ -1795,8 +1795,8 @@ public interface FfiTranslatorInterface {
 }
 
 /**
- * Lazy per-language offline translator (English → envit5, Chinese → HachimiMT). Blocking calls: run
- * `translate` off the main thread. See the module docs for the listener and panic guarantees.
+ * Lazy per-language offline translator (English → envit5, Chinese → HachimiMT, Japanese → OPUS-MT ja-en then envit5).
+ * Blocking calls: run `translate` off the main thread. See the module docs for the listener and panic guarantees.
  */
 open class FfiTranslator: Disposable, AutoCloseable, FfiTranslatorInterface
 {
@@ -1817,8 +1817,8 @@ open class FfiTranslator: Disposable, AutoCloseable, FfiTranslatorInterface
         this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
     }
     /**
-     * Creates the translator for the models under `models_dir` (which holds `nmt/envit5` and
-     * `nmt/hachimi-zh-vi`). Loads nothing; an engine is released `idle_unload_ms` after its last use.
+     * Creates the translator for the models under `models_dir` (which holds `nmt/envit5`,
+     * `nmt/hachimi-zh-vi` and `nmt/opus-mt-ja-en`). Loads nothing; an engine is released `idle_unload_ms` after its last use.
      * Fails with `Runtime` unless [`init_runtime`] succeeded first.
      */
     constructor(`modelsDir`: kotlin.String, `idleUnloadMs`: kotlin.ULong, `listener`: EngineStateListener) :
@@ -1894,7 +1894,7 @@ open class FfiTranslator: Disposable, AutoCloseable, FfiTranslatorInterface
 
     
     /**
-     * Loads `lang`'s engine in the background. Returns at once.
+     * Loads the engines `lang` needs in the background. Returns at once.
      */override fun `preload`(`lang`: FfiSourceLang)
         = 
     callWithPointer {
@@ -1908,7 +1908,7 @@ open class FfiTranslator: Disposable, AutoCloseable, FfiTranslatorInterface
 
     
     /**
-     * Releases every engine except `lang`'s, in the background. Returns at once.
+     * Releases every engine `lang` does not need, in the background. Returns at once.
      */override fun `retainOnly`(`lang`: FfiSourceLang)
         = 
     callWithPointer {
@@ -1922,7 +1922,7 @@ open class FfiTranslator: Disposable, AutoCloseable, FfiTranslatorInterface
 
     
     /**
-     * Waits for a running translation, releases both engines and stops the background threads. Later
+     * Waits for a running translation, releases every engine and stops the background threads. Later
      * `translate` calls fail with `Closed`. Idempotent; dropping the object closes it too.
      *
      * Kotlin name `shutdown()`: every generated Kotlin object already has `close()` (`AutoCloseable`, frees
@@ -2285,7 +2285,11 @@ public object FfiConverterTypeFfiSegmentEvent : FfiConverterRustBuffer<FfiSegmen
 enum class FfiSourceLang {
     
     EN,
-    ZH;
+    ZH,
+    /**
+     * Translated through English: its state is the ja-en engine's, and it also uses the `En` engine.
+     */
+    JA;
     companion object
 }
 

@@ -41,4 +41,11 @@ class DraftPolicyTest {
         assertFalse(shouldDraft("你好", null, SourceLang.ZH))
         assertTrue(shouldDraft("你好世界呀", null, SourceLang.ZH))
     }
+
+    @Test fun japanese_countsCharactersLikeChinese() {
+        assertFalse(shouldDraft("今日は", null, SourceLang.JA))
+        assertTrue(shouldDraft("今日はい", null, SourceLang.JA))
+        assertFalse(shouldDraft("今日はいい", "今日はい", SourceLang.JA))
+        assertTrue(shouldDraft("今日はいい天気", "今日はい", SourceLang.JA))
+    }
 }

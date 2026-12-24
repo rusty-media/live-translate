@@ -5,7 +5,7 @@
     <!-- Task 7: session notification, exit reasons, consent, tile -->
     <string name="notif_channel_name">Phiên dịch</string>
     <string name="notif_channel_desc">Hiển thị phụ đề dịch khi app chạy nền</string>
-    <string name="notif_title_running">Đang dịch EN/ZH → %1$s</string>
+    <string name="notif_title_running">Đang dịch EN/ZH/JA → %1$s</string>
     <string name="notif_waiting">Đang nghe âm thanh trong máy…</string>
     <string name="notif_music">♪ Đang phát nhạc</string>
     <string name="notif_action_stop">Dừng</string>
@@ -82,7 +82,7 @@
     <string name="dismiss">Đóng</string>
     <string name="background_warning">Chạy nền chưa được cho phép đầy đủ, app có thể bị tắt khi tắt màn hình.</string>
     <string name="action_fix">Sửa</string>
-    <string name="live_empty">Bấm Bắt đầu nghe, rồi mở video tiếng Anh hoặc tiếng Trung trên điện thoại. Phụ đề dịch sẽ hiện ngay trên video.</string>
+    <string name="live_empty">Bấm Bắt đầu nghe, rồi mở video tiếng Anh, tiếng Trung hoặc tiếng Nhật trên điện thoại. Phụ đề dịch sẽ hiện ngay trên video.</string>
     <string name="translating_placeholder">Đang dịch…</string>
     <string name="music_row">♪ Nhạc · %1$s</string>
     <string name="action_stop">Dừng</string>
@@ -92,8 +92,9 @@
     <string name="consent_explainer_body">Android sẽ hỏi quyền “ghi/truyền màn hình”. Hãy chọn Toàn màn hình rồi Bắt đầu. VoiceTrans chỉ dùng âm thanh để dịch, không ghi hình, không lưu, không gửi đi đâu. Biểu tượng chia sẻ màn hình sẽ hiện trên thanh trạng thái khi đang dịch.</string>
     <string name="source_en">Tiếng Anh</string>
     <string name="source_zh">Tiếng Trung</string>
+    <string name="source_ja">Tiếng Nhật</string>
     <string name="card_desc">%1$s: %2$s. Bản dịch: %3$s</string>
-    <string name="target_chip">EN/ZH → %1$s</string>
+    <string name="target_chip">EN/ZH/JA → %1$s</string>
     <string name="settings_language_header">Ngôn ngữ</string>
     <string name="settings_app_language">Ngôn ngữ ứng dụng</string>
     <string name="language_system">Theo hệ thống</string>
@@ -101,12 +102,14 @@
     <string name="language_en">English</string>
     <string name="settings_translate_to">Dịch sang</string>
     <string name="settings_source_language">Ngôn ngữ nguồn</string>
-    <string name="settings_source_helper">Chọn hẳn một ngôn ngữ thì app chỉ nạp model dịch của ngôn ngữ đó, đỡ tốn RAM. Nhận dạng giọng nói chỉ hỗ trợ tiếng Anh và tiếng Trung.</string>
+    <string name="settings_source_helper">Chọn hẳn một ngôn ngữ thì app chỉ nạp model dịch của ngôn ngữ đó, đỡ tốn RAM. Nhận dạng giọng nói hỗ trợ tiếng Anh, tiếng Trung và tiếng Nhật. Tiếng Nhật được dịch qua tiếng Anh.</string>
     <string name="source_mode_auto">Tự động</string>
-    <string name="source_mode_en">Tiếng Anh</string>
-    <string name="source_mode_zh">Tiếng Trung</string>
+    <string name="source_mode_en">Anh</string>
+    <string name="source_mode_zh">Trung</string>
+    <string name="source_mode_ja">Nhật</string>
     <string name="loading_model_en">Đang nạp model tiếng Anh…</string>
     <string name="loading_model_zh">Đang nạp model tiếng Trung…</string>
+    <string name="loading_model_ja">Đang nạp model tiếng Nhật…</string>
     <string name="settings_packs_header">Gói ngôn ngữ đã tải</string>
     <string name="in_use">Đang dùng</string>
     <string name="delete_pack_desc">Xoá gói %1$s</string>
