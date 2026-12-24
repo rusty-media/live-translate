@@ -53,7 +53,7 @@ fn main() -> eframe::Result<()> {
     }
 
     let Some(_instance_guard) = platform::acquire_single_instance(|| {
-        overlay_window::request_open_settings();
+        overlay_window::request_show_main();
     }) else {
         return Ok(());
     };
@@ -106,7 +106,8 @@ fn main() -> eframe::Result<()> {
             let ctx_wake = cc.egui_ctx.clone();
             let tray = AppTray::new(move |action| {
                 match action {
-                    tray::TrayAction::ShowSettings => overlay_window::request_open_settings(),
+                    tray::TrayAction::ShowMain => overlay_window::request_show_main(),
+                    tray::TrayAction::OpenSettings => overlay_window::wake_main_window(),
                     tray::TrayAction::Quit => {
                         platform::stop_hooks();
                         std::process::exit(0);
@@ -151,13 +152,13 @@ fn run_audio_diag() {
     eprintln!("[diag-audio] chunks={chunks} non_zero_chunks={non_zero_chunks} max_peak={max_peak:.6}");
 }
 
-/// The settings window. Its `transparent` flag also decides whether eframe's GL config has an alpha channel, and
+/// The main window. Its `transparent` flag also decides whether eframe's GL config has an alpha channel, and
 /// every window (the float sub too) is created with that config: it must be `true` on every platform, or the float
 /// sub cannot be see-through and its background opacity has no effect ("Cannot create transparent window: the GL
-/// config does not support it"). The settings window still paints an opaque canvas.
+/// config does not support it"). The main window still paints an opaque canvas.
 fn main_viewport() -> egui::ViewportBuilder {
     egui::ViewportBuilder::default()
-        .with_title("VoiceTrans VI — Cài đặt & Điều khiển")
+        .with_title(overlay_window::MAIN_TITLE)
         .with_decorations(true)
         .with_transparent(true)
         .with_taskbar(true)

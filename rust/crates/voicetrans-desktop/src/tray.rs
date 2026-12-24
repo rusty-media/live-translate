@@ -6,7 +6,8 @@ use tray_icon::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
-    ShowSettings,
+    ShowMain,
+    OpenSettings,
     ToggleFloatSub,
     ToggleLock,
     ToggleCapture,
@@ -21,12 +22,14 @@ pub struct AppTray {
 impl AppTray {
     pub fn new(on_wake: impl Fn(TrayAction) + Send + Sync + Clone + 'static) -> Option<Self> {
         let menu = Menu::new();
-        let item_settings = MenuItem::new("Mở bảng điều khiển", true, None);
+        let item_main = MenuItem::new("Mở cửa sổ chính", true, None);
+        let item_settings = MenuItem::new("Cài đặt…", true, None);
         let item_float = MenuItem::new("Hiện / Ẩn Float Sub", true, None);
         let item_lock = MenuItem::new("Khóa / Mở khóa Float Sub", true, None);
         let item_capture = MenuItem::new("Bắt đầu / Dừng thu âm", true, None);
         let item_quit = MenuItem::new("Thoát VoiceTrans VI", true, None);
 
+        let _ = menu.append(&item_main);
         let _ = menu.append(&item_settings);
         let _ = menu.append(&item_float);
         let _ = menu.append(&item_lock);
@@ -71,11 +74,12 @@ impl AppTray {
                 }
             );
             if should_open {
-                let _ = tx_tray.send(TrayAction::ShowSettings);
-                wake_tray(TrayAction::ShowSettings);
+                let _ = tx_tray.send(TrayAction::ShowMain);
+                wake_tray(TrayAction::ShowMain);
             }
         }));
 
+        let id_main: MenuId = item_main.id().clone();
         let id_settings: MenuId = item_settings.id().clone();
         let id_float: MenuId = item_float.id().clone();
         let id_lock: MenuId = item_lock.id().clone();
@@ -83,8 +87,10 @@ impl AppTray {
         let id_quit: MenuId = item_quit.id().clone();
 
         MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-            let action = if ev.id == id_settings {
-                Some(TrayAction::ShowSettings)
+            let action = if ev.id == id_main {
+                Some(TrayAction::ShowMain)
+            } else if ev.id == id_settings {
+                Some(TrayAction::OpenSettings)
             } else if ev.id == id_float {
                 Some(TrayAction::ToggleFloatSub)
             } else if ev.id == id_lock {

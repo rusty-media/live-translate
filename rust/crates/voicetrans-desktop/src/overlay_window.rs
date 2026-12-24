@@ -18,19 +18,37 @@ use crate::ui_theme::{
     TEXT_SECONDARY,
 };
 
-static OPEN_SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHOW_MAIN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EGUI_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
 
 pub fn register_egui_context(ctx: egui::Context) {
     let _ = EGUI_CTX.set(ctx);
 }
 
-pub fn request_open_settings() {
-    OPEN_SETTINGS_REQUESTED.store(true, Ordering::SeqCst);
-    platform::show_settings_window_native();
+/// Brings the main window up, from any thread.
+pub fn request_show_main() {
+    SHOW_MAIN_REQUESTED.store(true, Ordering::SeqCst);
+    wake_main_window();
+}
+
+/// Has the main window drawn even if it is in the tray: Windows does not draw a hidden window, so it is shown first.
+pub fn wake_main_window() {
+    platform::show_main_window_native();
     if let Some(ctx) = EGUI_CTX.get() {
         ctx.request_repaint();
     }
+}
+
+/// Window titles; the native helpers find their windows by them, so each is unique.
+pub const MAIN_TITLE: &str = "VoiceTrans VI — Phụ đề trực tiếp";
+const SETTINGS_TITLE: &str = "VoiceTrans VI — Cài đặt";
+const FLOAT_TITLE: &str = "VoiceTrans Subtitle";
+
+const SETTINGS_SIZE: [f32; 2] = [560.0, 600.0];
+const SETTINGS_MIN_SIZE: [f32; 2] = [520.0, 400.0];
+
+fn settings_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("voicetrans_settings")
 }
 
 /// The float sub's window, shared by everything that repaints or moves it.
@@ -38,7 +56,7 @@ pub fn float_viewport_id() -> ViewportId {
     ViewportId::from_hash_of("voicetrans_float_sub")
 }
 
-/// Repaints both windows; callable from any thread.
+/// Repaints every window (Settings is drawn with the main one); callable from any thread.
 fn wake_ui() {
     if let Some(ctx) = EGUI_CTX.get() {
         ctx.request_repaint();
@@ -48,12 +66,6 @@ fn wake_ui() {
 
 /// The float sub's initial size, in points. Its height then follows its text.
 const FLOAT_SUB_SIZE: (i32, i32) = (680, 130);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MainTab {
-    Transcript,
-    Settings,
-}
 
 #[derive(Clone)]
 pub struct SharedOverlayState {
@@ -163,15 +175,28 @@ pub struct VoiceTransApp {
     capture_handle: Option<std::thread::JoinHandle<()>>,
     pipeline_handle: Option<std::thread::JoinHandle<()>>,
     tray: Option<AppTray>,
-    settings_visible: bool,
-    active_tab: MainTab,
+    /// Whether the main window is shown rather than hidden in the tray.
+    main_visible: bool,
+    /// Whether the Settings window exists. It belongs to the main window and closes with it.
+    settings_open: bool,
+    /// Asked for from the tray: open Settings on the next frame, once the main window is up behind it.
+    settings_requested: bool,
+    float_window: FloatWindow,
     export_notice: Option<String>,
-    /// Measured when the Settings tab opens, after a cleanup and when a download starts or ends, not every frame.
+    /// Measured when Settings opens, after a cleanup and when a download starts or ends, not every frame.
     cache_stats: CacheStats,
     cache_measured_downloading: bool,
     /// Outcome of the last cleanup: a message, or what could not be deleted.
     cache_notice: Option<Result<String, String>>,
     float_viewport_id: ViewportId,
+}
+
+/// Where the float sub's native window is in its life; eframe creates it at the end of the frame that first shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatWindow {
+    None,
+    Creating,
+    Created,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,8 +271,10 @@ impl VoiceTransApp {
             capture_handle: None,
             pipeline_handle: None,
             tray,
-            settings_visible: true,
-            active_tab: MainTab::Transcript,
+            main_visible: true,
+            settings_open: false,
+            settings_requested: false,
+            float_window: FloatWindow::None,
             export_notice: None,
             cache_stats: CacheStats::default(),
             cache_measured_downloading: false,
@@ -463,7 +490,21 @@ impl VoiceTransApp {
             let x = area.left + (area.width() - w) / 2;
             let y = area.bottom - h - 48;
             st.pending_position = Some((x, y));
+            st.hwnd_initialized = false; // set it up again on its new screen
             st.config.overlay_position = MonitorBounds::save_position(x, y, w, h, &st.monitors);
+            st.config.save();
+        });
+    }
+
+    /// Back to the default place, on the primary monitor.
+    fn reset_float_position(&self) {
+        self.show_float_sub();
+        self.edit(|st| {
+            st.monitors = platform::enumerate_monitors();
+            st.config.overlay_position = None;
+            st.pending_position =
+                Some(MonitorBounds::resolve_position(None, &st.monitors, FLOAT_SUB_SIZE.0, FLOAT_SUB_SIZE.1));
+            st.hwnd_initialized = false;
             st.config.save();
         });
     }
@@ -501,18 +542,46 @@ impl VoiceTransApp {
         });
     }
 
-    fn show_settings(&mut self, ctx: &egui::Context) {
-        self.settings_visible = true;
-        platform::show_settings_window_native();
+    fn show_main(&mut self, ctx: &egui::Context) {
+        self.main_visible = true;
+        platform::show_main_window_native();
         ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
 
-    fn hide_settings_to_tray(&mut self, ctx: &egui::Context) {
-        self.settings_visible = false;
-        platform::hide_settings_window_native();
+    /// Hides the main window, and closes Settings with it.
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.main_visible = false;
+        self.settings_open = false;
+        self.settings_requested = false;
+        platform::hide_main_window_native();
         ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Visible(false));
+    }
+
+    /// Settings belongs to the main window, so that one is shown first if it is in the tray.
+    fn open_settings_from_tray(&mut self, ctx: &egui::Context) {
+        if !self.main_visible {
+            self.show_main(ctx);
+        }
+        self.settings_requested = true;
+        ctx.request_repaint();
+    }
+
+    /// Opens the Settings window, or brings the open one to the front.
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        let id = settings_viewport_id();
+        if !self.settings_open {
+            self.settings_open = true;
+            self.refresh_engine_state();
+            self.measure_cache();
+            self.cache_notice = None;
+            // Dark native title bar, whatever the system theme. Kept until the window exists.
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
+        }
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 }
 
@@ -535,17 +604,25 @@ impl eframe::App for VoiceTransApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        static SETTINGS_HWND_INIT: AtomicBool = AtomicBool::new(false);
-        if !SETTINGS_HWND_INIT.swap(true, Ordering::SeqCst) {
-            platform::init_settings_window("VoiceTrans VI — Cài đặt & Điều khiển");
+        static MAIN_HWND_INIT: AtomicBool = AtomicBool::new(false);
+        if !MAIN_HWND_INIT.swap(true, Ordering::SeqCst) {
+            platform::init_main_window(MAIN_TITLE);
         }
-        if OPEN_SETTINGS_REQUESTED.swap(false, Ordering::SeqCst) {
-            self.show_settings(ctx);
+        if self.float_window == FloatWindow::Creating {
+            platform::end_float_creation(FLOAT_TITLE);
+            self.float_window = FloatWindow::Created;
+        }
+        if SHOW_MAIN_REQUESTED.swap(false, Ordering::SeqCst) {
+            self.show_main(ctx);
+        }
+        if std::mem::take(&mut self.settings_requested) {
+            self.open_settings(ctx);
         }
 
         if let Some(action) = self.tray.as_ref().and_then(|t| t.poll_action()) {
             match action {
-                TrayAction::ShowSettings => self.show_settings(ctx),
+                TrayAction::ShowMain => self.show_main(ctx),
+                TrayAction::OpenSettings => self.open_settings_from_tray(ctx),
                 TrayAction::ToggleFloatSub => {
                     let next = self
                         .shared
@@ -578,7 +655,7 @@ impl eframe::App for VoiceTransApp {
                 .unwrap_or(true);
             if minimize_to_tray {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.hide_settings_to_tray(ctx);
+                self.hide_to_tray(ctx);
             } else {
                 platform::stop_hooks();
                 std::process::exit(0);
@@ -634,19 +711,25 @@ impl eframe::App for VoiceTransApp {
             ctx.request_repaint_of(self.float_viewport_id);
         }
 
-        if self.settings_visible {
-            self.render_settings_ui(ctx);
-        }
+        self.draw_windows(ctx);
 
         let float_visible = self
             .shared
             .lock()
             .map(|s| s.float_visible)
             .unwrap_or(true);
+        if !float_visible {
+            self.float_window = FloatWindow::None;
+        }
         if float_visible {
+            if self.float_window == FloatWindow::None {
+                platform::begin_float_creation();
+                self.float_window = FloatWindow::Creating;
+                ctx.request_repaint(); // the next frame ends it
+            }
             let shared_clone = self.shared.clone();
             let builder = ViewportBuilder::default()
-                .with_title("VoiceTrans Subtitle")
+                .with_title(FLOAT_TITLE)
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_always_on_top()
@@ -665,7 +748,34 @@ impl eframe::App for VoiceTransApp {
 const WINDOW_MARGIN: f32 = 20.0;
 
 impl VoiceTransApp {
-    fn render_settings_ui(&mut self, ctx: &egui::Context) {
+    fn draw_windows(&mut self, ctx: &egui::Context) {
+        if self.main_visible {
+            self.render_main_window(ctx);
+        }
+        self.show_settings_window(ctx);
+    }
+
+    /// The Settings window, while open. Closing it never closes the app.
+    fn show_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let builder = ViewportBuilder::default()
+            .with_title(SETTINGS_TITLE)
+            .with_decorations(true)
+            .with_inner_size(SETTINGS_SIZE)
+            .with_min_inner_size(SETTINGS_MIN_SIZE);
+        ctx.show_viewport_immediate(settings_viewport_id(), builder, |ctx, _class| {
+            self.render_settings_window(ctx);
+            if ctx.input(|i| i.viewport().close_requested()) {
+                self.settings_open = false;
+                // The window goes away once the main window is drawn without it.
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+        });
+    }
+
+    fn render_main_window(&mut self, ctx: &egui::Context) {
         let snapshot = self.shared.lock().unwrap().clone();
 
         egui::TopBottomPanel::bottom("footer")
@@ -682,40 +792,20 @@ impl VoiceTransApp {
                 left: WINDOW_MARGIN,
                 right: WINDOW_MARGIN,
                 top: 16.0,
-                bottom: 0.0,
+                bottom: 2.0, // room for the transcript card's outline
             }))
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                self.render_header(ui, &snapshot);
+                self.render_header(ctx, ui, &snapshot);
                 ui.add_space(8.0);
                 self.render_engine_banner(ui);
-                self.render_session_bar(ui, &snapshot);
-                ui.add_space(8.0);
-
-                let transcript = match snapshot.history.len() {
-                    0 => "Cuộc trò chuyện".to_owned(),
-                    n => format!("Cuộc trò chuyện ({n})"),
-                };
-                let tabs = [MainTab::Transcript, MainTab::Settings];
-                let current = tabs.iter().position(|t| *t == self.active_tab).unwrap_or(0);
-                if let Some(i) = ui_theme::segmented(ui, "tabs", &[&transcript, "Cài đặt"], current, true) {
-                    self.active_tab = tabs[i];
-                    if self.active_tab == MainTab::Settings {
-                        self.refresh_engine_state();
-                        self.measure_cache();
-                        self.cache_notice = None;
-                    }
-                }
-                ui.add_space(8.0);
-
-                match self.active_tab {
-                    MainTab::Transcript => self.render_transcript_tab(ctx, ui, &snapshot),
-                    MainTab::Settings => self.render_settings_tab(ctx, ui, &snapshot),
-                }
+                self.render_session_card(ctx, ui, &snapshot);
+                ui.add_space(10.0);
+                self.render_transcript(ctx, ui, &snapshot);
             });
     }
 
-    fn render_header(&self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+    fn render_header(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -727,6 +817,9 @@ impl VoiceTransApp {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui_theme::button(ui, "Cài đặt", ButtonKind::Secondary).clicked() {
+                    self.open_settings(ctx);
+                }
                 if snapshot.is_capturing {
                     ui_theme::status_pill(ui, "Đang thu âm", STATUS_GREEN);
                 } else {
@@ -768,8 +861,8 @@ impl VoiceTransApp {
         ui.add_space(8.0);
     }
 
-    /// The main action and what the app hears, on both tabs.
-    fn render_session_bar(&mut self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+    /// The live controls: the main action and what the app hears, the language, and the float sub.
+    fn render_session_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
         ui_theme::card(ui, None, |ui| {
             ui.horizontal(|ui| {
                 let (label, kind) = if snapshot.is_capturing {
@@ -803,6 +896,37 @@ impl VoiceTransApp {
             if let Some(warning) = &snapshot.capture_warning {
                 ui.label(RichText::new(warning).size(12.0).color(TEXT_DANGER));
             }
+            ui_theme::separator(ui);
+            self.render_source_row(ui, snapshot);
+            ui_theme::separator(ui);
+
+            let (visible, locked) = (snapshot.float_visible, snapshot.config.is_locked);
+            let state = match (visible, locked) {
+                (false, _) => "Đang ẩn.",
+                (true, false) => "Đang hiện. Nhấn giữ rồi kéo để di chuyển.",
+                (true, true) => LOCKED_HINT,
+            };
+            ui_theme::row(ui, "Phụ đề nổi (Float Sub)", Some(state), |ui| {
+                let label = if locked { "Mở khóa" } else { "Khóa" };
+                if ui_theme::button(ui, label, ButtonKind::Secondary).clicked() {
+                    self.set_locked(ctx, !locked);
+                }
+                let label = if visible { "Ẩn" } else { "Hiện" };
+                if ui_theme::button(ui, label, ButtonKind::Secondary).clicked() {
+                    self.set_float_visible(ctx, !visible);
+                }
+            });
+        });
+    }
+
+    fn render_source_row(&mut self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+        ui_theme::row(ui, "Ngôn ngữ nguồn", Some("Dịch sang tiếng Việt."), |ui| {
+            let modes = [SourceMode::Auto, SourceMode::En, SourceMode::Zh];
+            let selected = modes.iter().position(|m| *m == snapshot.config.source_mode).unwrap_or(0);
+            let labels = ["Tự động", "Tiếng Anh", "Tiếng Trung"];
+            if let Some(i) = ui_theme::segmented(ui, "source", &labels, selected, false) {
+                self.set_source_mode(modes[i]);
+            }
         });
     }
 
@@ -810,7 +934,7 @@ impl VoiceTransApp {
         ui.horizontal(|ui| {
             if ui_theme::button(ui, "Thu gọn, chỉ hiện Float Sub", ButtonKind::Secondary).clicked() {
                 self.set_float_visible(ctx, true);
-                self.hide_settings_to_tray(ctx);
+                self.hide_to_tray(ctx);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui_theme::button(ui, "Thoát", ButtonKind::Destructive).clicked() {
@@ -821,9 +945,26 @@ impl VoiceTransApp {
         });
     }
 
-    fn render_settings_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+    fn render_settings_window(&mut self, ctx: &egui::Context) {
+        let snapshot = self.shared.lock().unwrap().clone();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin {
+                left: WINDOW_MARGIN,
+                right: WINDOW_MARGIN,
+                top: 14.0,
+                bottom: 0.0,
+            }))
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                // Widget animations are shared by all windows: keep these ids apart from the main window's.
+                ui.push_id("settings", |ui| self.render_settings_cards(ui, &snapshot));
+            });
+    }
+
+    fn render_settings_cards(&mut self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            self.render_float_sub_card(ctx, ui, snapshot);
+            self.render_engine_banner(ui);
+            self.render_appearance_card(ui, snapshot);
             ui.add_space(10.0);
             self.render_translation_card(ui, snapshot);
             ui.add_space(10.0);
@@ -833,36 +974,20 @@ impl VoiceTransApp {
             ui.add_space(10.0);
             ui_theme::card(ui, Some("Ứng dụng"), |ui| {
                 let mut on = snapshot.config.minimize_to_tray_on_close;
-                let title = "Thu gọn xuống khay khi đóng cửa sổ";
-                ui_theme::row(ui, title, Some("Tắt để thoát hẳn khi đóng cửa sổ."), |ui| {
+                let title = "Thu gọn xuống khay khi đóng cửa sổ chính";
+                ui_theme::row(ui, title, Some("Tắt để thoát hẳn khi đóng cửa sổ chính."), |ui| {
                     if ui_theme::switch(ui, &mut on, title) {
                         self.edit_config(|c| c.minimize_to_tray_on_close = on);
                     }
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(14.0);
         });
     }
 
-    fn render_float_sub_card(&self, ctx: &egui::Context, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+    fn render_appearance_card(&self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
         let config = &snapshot.config;
-        ui_theme::card(ui, Some("Phụ đề nổi (Float Sub)"), |ui| {
-            let mut visible = snapshot.float_visible;
-            ui_theme::row(ui, "Hiển thị trên màn hình", None, |ui| {
-                if ui_theme::switch(ui, &mut visible, "Hiển thị trên màn hình") {
-                    self.set_float_visible(ctx, visible);
-                }
-            });
-            ui_theme::separator(ui);
-
-            let mut locked = config.is_locked;
-            ui_theme::row(ui, "Khóa, cho nhấp chuột xuyên qua", Some(LOCK_HINT), |ui| {
-                if ui_theme::switch(ui, &mut locked, "Khóa, cho nhấp chuột xuyên qua") {
-                    self.set_locked(ctx, locked);
-                }
-            });
-            ui_theme::separator(ui);
-
+        ui_theme::card(ui, Some("Giao diện phụ đề"), |ui| {
             ui_theme::row(ui, "Nội dung", None, |ui| {
                 let modes = [OverlayMode::Bilingual, OverlayMode::TranslationOnly, OverlayMode::SourceOnly];
                 let selected = modes.iter().position(|m| *m == config.mode).unwrap_or(0);
@@ -894,19 +1019,19 @@ impl VoiceTransApp {
                 let resp = ui.add(bg_opacity_slider(&mut opacity));
                 self.apply_slider(&resp, |c| c.bg_opacity = opacity);
             });
+            ui_theme::separator(ui);
+
+            ui_theme::row(ui, "Vị trí", Some("Cạnh dưới màn hình chính."), |ui| {
+                if ui_theme::button(ui, "Đặt lại vị trí", ButtonKind::Secondary).clicked() {
+                    self.reset_float_position();
+                }
+            });
         });
     }
 
     fn render_translation_card(&mut self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
         ui_theme::card(ui, Some("Ngôn ngữ và model"), |ui| {
-            ui_theme::row(ui, "Ngôn ngữ nguồn", Some("Dịch sang tiếng Việt."), |ui| {
-                let modes = [SourceMode::Auto, SourceMode::En, SourceMode::Zh];
-                let selected = modes.iter().position(|m| *m == snapshot.config.source_mode).unwrap_or(0);
-                let labels = ["Tự động", "Tiếng Anh", "Tiếng Trung"];
-                if let Some(i) = ui_theme::segmented(ui, "source", &labels, selected, false) {
-                    self.set_source_mode(modes[i]);
-                }
-            });
+            self.render_source_row(ui, snapshot);
             ui_theme::separator(ui);
 
             let dir = &self.models_dir;
@@ -1017,7 +1142,7 @@ impl VoiceTransApp {
         });
     }
 
-    fn render_transcript_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+    fn render_transcript(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
         ui.horizontal_wrapped(|ui| {
             if ui_theme::button(ui, "Sao chép tất cả", ButtonKind::Secondary).clicked() {
                 ctx.copy_text(transcript_text(&snapshot.history));
@@ -1091,11 +1216,11 @@ impl VoiceTransApp {
     }
 }
 
-/// How the locked float sub is moved, under its switch.
+/// The float sub's state while locked, and how it is moved then.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-const LOCK_HINT: &str = "Vẫn di chuyển được: nhấn giữ phụ đề khoảng 0,4 giây rồi kéo.";
+const LOCKED_HINT: &str = "Đang khóa: nhấp chuột xuyên qua, nhấn giữ 0,4 giây để kéo.";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-const LOCK_HINT: &str = "Mở khóa để di chuyển phụ đề.";
+const LOCKED_HINT: &str = "Đang khóa: nhấp chuột xuyên qua. Mở khóa để di chuyển.";
 
 /// 0 % (no background at all) to 95 %.
 fn bg_opacity_slider(opacity: &mut f32) -> egui::Slider<'_> {
@@ -1123,10 +1248,16 @@ fn render_float_sub_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedOverl
     let mut snapshot = shared.lock().unwrap().clone();
 
     if !snapshot.hwnd_initialized {
+        let ready = platform::init_float_overlay_window(ctx, FLOAT_TITLE, snapshot.config.is_locked);
         if let Ok(mut st) = shared.lock() {
-            st.hwnd_initialized = true;
+            st.hwnd_initialized = ready;
         }
-        platform::init_float_overlay_window(ctx, "VoiceTrans Subtitle", snapshot.config.is_locked);
+        if !ready {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    } else if cfg!(target_os = "macos") {
+        // AppKit and winit may touch the window after its first frame (new screen, new Space): cheap to re-check.
+        platform::keep_float_on_top(FLOAT_TITLE);
     }
 
     if let Some((px, py)) = snapshot.pending_position.take() {
@@ -1696,8 +1827,10 @@ mod main_window_tests {
             capture_handle: None,
             pipeline_handle: None,
             tray: None,
-            settings_visible: true,
-            active_tab: MainTab::Transcript,
+            main_visible: true,
+            settings_open: false,
+            settings_requested: false,
+            float_window: FloatWindow::None,
             export_notice: None,
             cache_stats: CacheStats::default(),
             cache_measured_downloading: false,
@@ -1711,26 +1844,249 @@ mod main_window_tests {
         app
     }
 
-    #[test]
-    fn an_idle_main_window_asks_for_no_repaint() {
-        for tab in [MainTab::Transcript, MainTab::Settings] {
+    /// A frame's texts with their places, and when the window wants to be drawn again.
+    #[derive(Clone)]
+    struct Drawn {
+        texts: Vec<(String, egui::Rect)>,
+        repaint_delay: std::time::Duration,
+        screen: egui::Rect,
+    }
+
+    impl Drawn {
+        fn new(out: &egui::FullOutput, id: ViewportId, screen: egui::Rect) -> Self {
+            let text = |s: &egui::epaint::ClippedShape| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => None,
+            };
+            Self {
+                texts: out.shapes.iter().filter_map(text).collect(),
+                repaint_delay: out.viewport_output[&id].repaint_delay,
+                screen,
+            }
+        }
+
+        fn find(&self, text: &str) -> Option<egui::Rect> {
+            self.texts.iter().find(|(t, _)| t == text).map(|(_, r)| *r)
+        }
+
+        /// No text runs out of the sides or over another.
+        fn assert_fits(&self) {
+            for (i, (a, ra)) in self.texts.iter().enumerate() {
+                assert!(ra.left() >= 0.0 && ra.right() <= self.screen.width(), "{a} at {ra:?}");
+                for (b, rb) in &self.texts[i + 1..] {
+                    assert!(!ra.shrink(1.0).intersects(rb.shrink(1.0)), "{a} {ra:?} overlaps {b} {rb:?}");
+                }
+            }
+        }
+    }
+
+    /// Stands in for eframe: draws the main window and, nested in it as eframe does, the Settings window.
+    struct Windows {
+        ctx: egui::Context,
+        time: f64,
+        main_size: egui::Vec2,
+        settings: std::rc::Rc<std::cell::RefCell<SettingsWindow>>,
+    }
+
+    #[derive(Default)]
+    struct SettingsWindow {
+        size: egui::Vec2,
+        close: bool,
+        drawn: Option<Drawn>,
+        commands: Vec<egui::ViewportCommand>,
+        title: Option<String>,
+    }
+
+    fn input(id: ViewportId, size: egui::Vec2, time: f64, close: bool, events: Vec<egui::Event>) -> egui::RawInput {
+        let info = egui::ViewportInfo {
+            events: if close { vec![egui::ViewportEvent::Close] } else { Vec::new() },
+            ..Default::default()
+        };
+        egui::RawInput {
+            viewport_id: id,
+            viewports: std::iter::once((id, info)).collect(),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(time),
+            events,
+            ..Default::default()
+        }
+    }
+
+    impl Windows {
+        fn new(main_size: [f32; 2], settings_size: [f32; 2]) -> Self {
             let ctx = egui::Context::default();
+            ctx.set_embed_viewports(false);
             ui_theme::install_fonts(&ctx, Vec::new());
             ui_theme::apply_theme(&ctx);
-            let mut app = app(true);
-            app.active_tab = tab;
-            let mut delay = std::time::Duration::ZERO;
-            for frame in 0..20 {
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 640.0))),
-                    time: Some(frame as f64 * 0.1),
-                    ..Default::default()
+            let settings = std::rc::Rc::new(std::cell::RefCell::new(SettingsWindow {
+                size: settings_size.into(),
+                ..Default::default()
+            }));
+            let window = settings.clone();
+            egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+                let id = viewport.ids.this;
+                assert_eq!(id, settings_viewport_id());
+                let (size, close) = {
+                    let mut w = window.borrow_mut();
+                    (w.size, std::mem::take(&mut w.close))
                 };
-                let out = ctx.run(input, |ctx| app.render_settings_ui(ctx));
-                delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
-            }
-            assert_eq!(delay, std::time::Duration::MAX, "{tab:?} keeps repainting");
+                let time = ctx.input(|i| i.time);
+                let out = ctx.run(input(id, size, time, close, Vec::new()), |ctx| (viewport.viewport_ui_cb)(ctx));
+                let mut w = window.borrow_mut();
+                w.drawn = Some(Drawn::new(&out, id, egui::Rect::from_min_size(egui::Pos2::ZERO, size)));
+                w.title = viewport.builder.title.clone();
+            });
+            Self { ctx, time: 0.0, main_size: main_size.into(), settings }
         }
+
+        /// Draws one frame. Returns the main window and, if it is open, the Settings window.
+        fn frame(&mut self, app: &mut VoiceTransApp, events: Vec<egui::Event>) -> (Drawn, Option<Drawn>) {
+            self.time += 0.1;
+            self.settings.borrow_mut().drawn = None;
+            let id = ViewportId::ROOT;
+            let out = self.ctx.run(input(id, self.main_size, self.time, false, events), |ctx| app.draw_windows(ctx));
+            // egui hands over the commands of nested windows with the main window's.
+            if let Some(settings) = out.viewport_output.get(&settings_viewport_id()) {
+                self.settings.borrow_mut().commands.extend(settings.commands.iter().cloned());
+            }
+            let main = Drawn::new(&out, id, egui::Rect::from_min_size(egui::Pos2::ZERO, self.main_size));
+            (main, self.settings.borrow().drawn.clone())
+        }
+
+        fn settle(&mut self, app: &mut VoiceTransApp) -> (Drawn, Option<Drawn>) {
+            for _ in 0..19 {
+                self.frame(app, Vec::new());
+            }
+            self.frame(app, Vec::new())
+        }
+
+        fn click_main(&mut self, app: &mut VoiceTransApp, label: &str) {
+            self.frame(app, Vec::new());
+            let pos = self.frame(app, Vec::new()).0.find(label).expect(label).center();
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(app, vec![egui::Event::PointerMoved(pos), press(true)]);
+            self.frame(app, vec![press(false)]);
+        }
+    }
+
+    const MAIN_SIZE: [f32; 2] = [600.0, 640.0];
+    const MAIN_MIN_SIZE: [f32; 2] = [520.0, 480.0];
+
+    #[test]
+    fn the_settings_button_opens_a_separate_window_and_closing_it_keeps_the_app() {
+        let mut app = app(true);
+        let mut windows = Windows::new(MAIN_SIZE, SETTINGS_SIZE);
+        assert!(windows.frame(&mut app, Vec::new()).1.is_none(), "closed at start");
+
+        for _ in 0..2 {
+            windows.click_main(&mut app, "Cài đặt");
+            assert!(app.settings_open);
+            let (main, settings) = windows.frame(&mut app, Vec::new());
+            let settings = settings.expect("a second window");
+            assert!(settings.find("Độ đậm nền").is_some());
+            assert!(main.find("Độ đậm nền").is_none(), "settings are not in the main window");
+            assert_eq!(windows.settings.borrow().title.as_deref(), Some("VoiceTrans VI — Cài đặt"));
+
+            windows.settings.borrow_mut().close = true;
+            windows.frame(&mut app, Vec::new());
+            assert!(!app.settings_open && app.main_visible);
+            let (main, settings) = windows.frame(&mut app, Vec::new());
+            assert!(settings.is_none());
+            assert!(main.find("Bắt đầu thu âm").is_some(), "the main window stays");
+        }
+    }
+
+    #[test]
+    fn opening_settings_again_brings_the_open_window_to_the_front() {
+        let mut app = app(false);
+        let mut windows = Windows::new(MAIN_SIZE, SETTINGS_SIZE);
+        windows.click_main(&mut app, "Cài đặt");
+        windows.settle(&mut app);
+        windows.settings.borrow_mut().commands.clear();
+        windows.click_main(&mut app, "Cài đặt");
+        windows.frame(&mut app, Vec::new());
+        assert!(app.settings_open);
+        assert!(windows.settings.borrow().commands.contains(&egui::ViewportCommand::Focus));
+    }
+
+    #[test]
+    fn the_tray_opens_settings_after_the_main_window_and_hiding_closes_both() {
+        let mut app = app(false);
+        let ctx = egui::Context::default();
+        app.open_settings(&ctx);
+        app.hide_to_tray(&ctx);
+        assert!(!app.main_visible && !app.settings_open);
+
+        app.open_settings_from_tray(&ctx);
+        assert!(app.main_visible && app.settings_requested);
+        assert!(!app.settings_open, "opened on the next frame, or the main window would cover it");
+    }
+
+    #[test]
+    fn idle_windows_ask_for_no_repaint() {
+        for settings_open in [false, true] {
+            let mut app = app(true);
+            app.settings_open = settings_open;
+            let (main, settings) = Windows::new(MAIN_SIZE, SETTINGS_SIZE).settle(&mut app);
+            assert_eq!(main.repaint_delay, std::time::Duration::MAX, "main, settings open: {settings_open}");
+            assert_eq!(settings.is_some(), settings_open);
+            if let Some(settings) = settings {
+                assert_eq!(settings.repaint_delay, std::time::Duration::MAX, "settings");
+            }
+        }
+    }
+
+    #[test]
+    fn both_windows_fit_at_their_default_and_smallest_sizes() {
+        // Rows scrolled out of view are not painted: the tall window shows all of them, at the smallest width.
+        let every_row = [SETTINGS_MIN_SIZE[0], 1600.0];
+        for (main_size, settings_size) in
+            [(MAIN_SIZE, SETTINGS_SIZE), (MAIN_MIN_SIZE, SETTINGS_MIN_SIZE), (MAIN_MIN_SIZE, every_row)]
+        {
+            for (locked, capturing) in [(false, false), (true, false), (true, true)] {
+                let mut app = app(false);
+                app.settings_open = true;
+                {
+                    let mut st = app.shared.lock().unwrap();
+                    st.config.is_locked = locked;
+                    st.is_capturing = capturing;
+                    st.monitors = vec![MonitorInfo {
+                        id: "1".into(),
+                        name: "Màn hình 1 (Chính)".into(),
+                        work_area: voicetrans_core::overlay::MonitorRect { left: 0, top: 0, right: 1920, bottom: 1080 },
+                        dpi: 96,
+                        is_primary: true,
+                    }];
+                }
+                let (main, settings) = Windows::new(main_size, settings_size).settle(&mut app);
+                main.assert_fits();
+                let settings = settings.expect("settings window");
+                settings.assert_fits();
+                if settings_size == every_row {
+                    for row in ["Nội dung", "Đặt lại vị trí", "Kiểm tra lại", CLEAR_ALL, "Quét lại", "Ứng dụng"] {
+                        assert!(settings.find(row).is_some(), "{row} is missing");
+                    }
+                }
+                let bottom = main.texts.iter().map(|(_, r)| r.bottom()).fold(0.0, f32::max);
+                assert!(bottom <= main_size[1], "main window content ends at {bottom}");
+            }
+        }
+    }
+
+    #[test]
+    fn resetting_the_position_forgets_the_saved_one_and_shows_the_float_sub() {
+        let app = app(false);
+        app.shared.lock().unwrap().float_visible = false;
+        app.shared.lock().unwrap().hwnd_initialized = true;
+        app.reset_float_position();
+        let st = app.shared.lock().unwrap();
+        assert!(st.float_visible && !st.hwnd_initialized && st.pending_position.is_some());
+        assert_eq!(st.config.overlay_position, None);
     }
 
     const CLEAR_TEMP: &str = "Dọn dẹp cache tạm";
@@ -1744,7 +2100,6 @@ mod main_window_tests {
         std::fs::write(dir.join("nmt/model.tmp"), vec![0u8; 500_000]).unwrap();
         let mut app = app(false);
         app.models_dir = dir;
-        app.active_tab = MainTab::Settings;
         app.measure_cache();
         app
     }

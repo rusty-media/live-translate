@@ -10,11 +10,12 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    ShowWindowAsync, GWL_EXSTYLE, SW_HIDE, SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    FindWindowW, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
-static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 use crate::audio_wasapi;
 use crate::hold_drag_hook;
@@ -107,7 +108,9 @@ pub fn take_capture_error() -> Option<String> {
 
 /// The float sub's background is painted by egui into a per-pixel transparent window, as on macOS. Never give the
 /// window a constant alpha (`SetLayeredWindowAttributes` with `LWA_ALPHA`): that fades the subtitle text too.
-pub fn init_float_overlay_window(_ctx: &egui::Context, title: &str, locked: bool) {
+///
+/// Returns whether the window was there to set up; if not, call again.
+pub fn init_float_overlay_window(_ctx: &egui::Context, title: &str, locked: bool) -> bool {
     unsafe {
         let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
         if let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) {
@@ -117,7 +120,29 @@ pub fn init_float_overlay_window(_ctx: &egui::Context, title: &str, locked: bool
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | extra);
                 hold_drag_hook::set_overlay_hwnd(hwnd.0 as isize);
                 hold_drag_hook::set_locked_state(locked);
+                return keep_float_on_top(title);
             }
+        }
+    }
+    false
+}
+
+/// Nothing to prepare on Windows.
+pub fn begin_float_creation() {}
+
+pub fn end_float_creation(_title: &str) {}
+
+/// Puts the float sub in the topmost band, above borderless full-screen windows on any monitor. The extended style
+/// alone does not: Windows only moves a window there through `SetWindowPos`. Returns whether its window exists.
+pub fn keep_float_on_top(title: &str) -> bool {
+    unsafe {
+        let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+        match FindWindowW(None, PCWSTR(wide.as_ptr())) {
+            Ok(hwnd) if !hwnd.is_invalid() => {
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -134,19 +159,19 @@ pub fn stop_hooks() {
     hold_drag_hook::stop_hold_drag_hook();
 }
 
-pub fn init_settings_window(title: &str) {
+pub fn init_main_window(title: &str) {
     unsafe {
         let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
         if let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) {
             if !hwnd.is_invalid() {
-                SETTINGS_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+                MAIN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             }
         }
     }
 }
 
-pub fn show_settings_window_native() {
-    let raw = SETTINGS_HWND.load(Ordering::SeqCst);
+pub fn show_main_window_native() {
+    let raw = MAIN_HWND.load(Ordering::SeqCst);
     if raw != 0 {
         unsafe {
             let hwnd = HWND(raw as *mut _);
@@ -157,8 +182,8 @@ pub fn show_settings_window_native() {
     }
 }
 
-pub fn hide_settings_window_native() {
-    let raw = SETTINGS_HWND.load(Ordering::SeqCst);
+pub fn hide_main_window_native() {
+    let raw = MAIN_HWND.load(Ordering::SeqCst);
     if raw != 0 {
         unsafe {
             let _ = ShowWindow(HWND(raw as *mut _), SW_HIDE);

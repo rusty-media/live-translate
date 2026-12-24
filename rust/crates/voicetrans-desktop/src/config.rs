@@ -47,6 +47,9 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> Option<PathBuf> {
+        if cfg!(test) {
+            return None; // tests must not touch the user's settings
+        }
         ProjectDirs::from("io.github", "thanhngochoang", "VoiceTrans")
             .map(|dirs| dirs.config_dir().join("config.json"))
     }
