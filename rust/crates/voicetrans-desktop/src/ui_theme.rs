@@ -367,7 +367,7 @@ fn shadow_offsets(unit: f32) -> [(Vec2, f32); 10] {
     ]
 }
 
-/// Language pill (EN / ZH), centred on a text line of `line_height`.
+/// Language pill (EN / ZH / JA), centred on a text line of `line_height`.
 pub fn language_badge(ui: &mut Ui, code: &str, size: f32, line_height: f32) {
     let (fill, text) = badge_colors(code);
     let galley = ui.painter().layout_no_wrap(code.to_owned(), semibold(size), text);
@@ -432,7 +432,7 @@ mod tests {
             pairs.push(("button", text, fill));
             pairs.push(("hovered button", text, hover));
         }
-        for code in ["EN", "ZH"] {
+        for code in ["EN", "ZH", "JA"] {
             let (fill, text) = badge_colors(code);
             pairs.push(("badge", text, fill));
         }
