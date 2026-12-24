@@ -921,9 +921,9 @@ impl VoiceTransApp {
 
     fn render_source_row(&mut self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
         ui_theme::row(ui, "Ngôn ngữ nguồn", Some("Dịch sang tiếng Việt."), |ui| {
-            let modes = [SourceMode::Auto, SourceMode::En, SourceMode::Zh];
+            let modes = [SourceMode::Auto, SourceMode::En, SourceMode::Zh, SourceMode::Ja];
             let selected = modes.iter().position(|m| *m == snapshot.config.source_mode).unwrap_or(0);
-            let labels = ["Tự động", "Tiếng Anh", "Tiếng Trung"];
+            let labels = ["Tự động", "Anh", "Trung", "Nhật"];
             if let Some(i) = ui_theme::segmented(ui, "source", &labels, selected, false) {
                 self.set_source_mode(modes[i]);
             }
@@ -1592,6 +1592,8 @@ fn pending_translation_text(source_lang: SourceLang, loading: Option<SourceLang>
     match loading {
         Some(SourceLang::En) if source_lang == SourceLang::En => "Đang nạp model tiếng Anh…",
         Some(SourceLang::Zh) if source_lang == SourceLang::Zh => "Đang nạp model tiếng Trung…",
+        // Japanese is translated through English, so it waits for both engines.
+        Some(SourceLang::Ja | SourceLang::En) if source_lang == SourceLang::Ja => "Đang nạp model tiếng Nhật…",
         _ => "Đang dịch…",
     }
 }
@@ -2079,6 +2081,32 @@ mod main_window_tests {
     }
 
     #[test]
+    fn all_four_source_modes_fit_on_one_line_whichever_is_selected() {
+        const LABELS: [&str; 4] = ["Tự động", "Anh", "Trung", "Nhật"];
+        for size in [MAIN_SIZE, MAIN_MIN_SIZE] {
+            for mode in [SourceMode::Auto, SourceMode::En, SourceMode::Zh, SourceMode::Ja] {
+                let mut app = app(false);
+                app.shared.lock().unwrap().config.source_mode = mode;
+                let (main, _) = Windows::new(size, SETTINGS_SIZE).settle(&mut app);
+                main.assert_fits();
+                let find = |text: &str| main.find(text).unwrap_or_else(|| panic!("{text} is missing at {size:?}"));
+
+                // Title and hint stay on one line, left of the segments, which keep the window's margin.
+                let title = find("Ngôn ngữ nguồn");
+                let hint = find("Dịch sang tiếng Việt.");
+                assert!(title.height() < 20.0 && hint.height() < 20.0, "wrapped: {title:?} {hint:?}");
+                let mut left = title.right().max(hint.right());
+                for label in LABELS {
+                    let rect = find(label);
+                    assert!(rect.left() > left, "{label} {rect:?} starts before {left} at {size:?}");
+                    left = rect.right();
+                }
+                assert!(left <= size[0] - WINDOW_MARGIN, "segments end at {left} at {size:?}");
+            }
+        }
+    }
+
+    #[test]
     fn resetting_the_position_forgets_the_saved_one_and_shows_the_float_sub() {
         let app = app(false);
         app.shared.lock().unwrap().float_visible = false;
@@ -2326,5 +2354,33 @@ mod tests {
             "Đang nạp model tiếng Anh…"
         );
         assert_eq!(pending_translation_text(SourceLang::En, Some(SourceLang::Zh)), "Đang dịch…");
+        // Japanese goes through English, so it waits for both engines.
+        for loading in [SourceLang::Ja, SourceLang::En] {
+            assert_eq!(
+                pending_translation_text(SourceLang::Ja, Some(loading)),
+                "Đang nạp model tiếng Nhật…"
+            );
+        }
+        assert_eq!(pending_translation_text(SourceLang::En, Some(SourceLang::Ja)), "Đang dịch…");
+    }
+
+    #[test]
+    fn a_japanese_sentence_has_a_ja_badge() {
+        let mut st = state();
+        let PipelineEvent::Utterance(mut sentence) = utterance(1, "source") else { unreachable!() };
+        sentence.source_lang = SourceLang::Ja;
+        st.apply_pipeline_event(PipelineEvent::Utterance(sentence));
+        let ctx = egui::Context::default();
+        ui_theme::install_fonts(&ctx, Vec::new());
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_float_sub(ui, &st, false);
+            });
+        });
+        let painted = |text: &str| {
+            out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == text))
+        };
+        assert!(painted("JA"));
+        assert!(!painted("ZH") && !painted("EN"));
     }
 }
