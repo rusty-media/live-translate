@@ -184,6 +184,12 @@ private fun MainPage(state: SettingsUiState, actions: SettingsActions, onBack: (
             LinkRow(stringResource(R.string.settings_reopen_background), onClick = actions.onReopenBackgroundSetup)
         }
 
+        Section(stringResource(R.string.settings_models_header)) {
+            StatusLine(stringResource(R.string.settings_shared_models), state.background.sharedModels,
+                stringResource(if (state.background.sharedModels) R.string.status_granted else R.string.status_not_granted), actions.onRequestSharedModels)
+            Text(stringResource(R.string.settings_shared_models_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
         Section(stringResource(R.string.settings_about)) {
             LinkRow(stringResource(R.string.settings_about), onClick = openAbout, tag = "settings_about_row")
         }

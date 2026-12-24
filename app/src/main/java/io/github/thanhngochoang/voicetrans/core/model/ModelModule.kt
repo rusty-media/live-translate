@@ -20,5 +20,11 @@ object ModelModule {
         root = File(context.filesDir, "models"),
         catalog = { ModelCatalog.parse(context.assets.open(CATALOG_ASSET).bufferedReader().use { it.readText() }) },
         downloader = HttpModelDownloader(),
+        sharing = ModelSharing(
+            sharedDir = SharedModels::storageDir,
+            peers = ProviderPeerSource(context),
+            appId = context.packageName,
+            verified = VerifiedFiles(File(context.filesDir, "shared-models-verified.properties")),
+        ),
     )
 }

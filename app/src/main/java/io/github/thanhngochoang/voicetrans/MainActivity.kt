@@ -11,6 +11,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import dagger.hilt.android.AndroidEntryPoint
+import io.github.thanhngochoang.voicetrans.core.model.ModelStore
 import io.github.thanhngochoang.voicetrans.core.settings.SettingsRepository
 import io.github.thanhngochoang.voicetrans.core.settings.ThemeMode
 import io.github.thanhngochoang.voicetrans.feature.session.CaptureConsent
@@ -24,6 +25,7 @@ import javax.inject.Inject
 @AndroidEntryPoint
 class MainActivity : AppCompatActivity() {
     @Inject lateinit var settings: SettingsRepository
+    @Inject lateinit var modelStore: ModelStore
     private val live: LiveViewModel by viewModels()
     private lateinit var consent: CaptureConsent
     private val autoStart = mutableStateOf(false)
@@ -51,6 +53,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        modelStore.checkSharedAccess() // All files access may have been granted in the system settings
     }
 
     override fun onNewIntent(intent: Intent) {

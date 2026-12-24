@@ -40,5 +40,6 @@ class SettingsActions(
     val onDraftTranslation: (Boolean) -> Unit = {},
     val onSourceMode: (SourceMode) -> Unit = {},
     val onReopenBackgroundSetup: () -> Unit,
+    val onRequestSharedModels: () -> Unit = {},
     val overlayControls: OverlayControls,
 )
