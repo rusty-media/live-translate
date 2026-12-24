@@ -1,40 +1,40 @@
 {
   "version": 2,
-  "release": "voicetrans-models-2026.12.24",
+  "release": "voicetrans-models-2026.12.24-ja",
   "note": "Written by scripts/publish-models.py. Android and the desktop app both download \"files\" and \"nmt\" on first run. Original sources: scripts/models-upstream.json and scripts/export-nmt.py.",
   "archives": [],
   "files": [
     {
       "id": "asr-sv.model.int8.onnx",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/asr-sv.model.int8.onnx",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/asr-sv.model.int8.onnx",
       "dest": "asr-sv/model.int8.onnx",
       "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
       "size": 239233841
     },
     {
       "id": "asr-sv.tokens.txt",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/asr-sv.tokens.txt",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/asr-sv.tokens.txt",
       "dest": "asr-sv/tokens.txt",
       "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
       "size": 315894
     },
     {
       "id": "vad.silero_vad.onnx",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/vad.silero_vad.onnx",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/vad.silero_vad.onnx",
       "dest": "vad/silero_vad.onnx",
       "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
       "size": 643854
     },
     {
       "id": "tagging.model.int8.onnx",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/tagging.model.int8.onnx",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/tagging.model.int8.onnx",
       "dest": "tagging/model.int8.onnx",
       "sha256": "73aa22e783115f6a4ae169b36089907e07d0fd44795595eddea9c1bfc74cc945",
       "size": 6133417
     },
     {
       "id": "tagging.class_labels_indices.csv",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/tagging.class_labels_indices.csv",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/tagging.class_labels_indices.csv",
       "dest": "tagging/class_labels_indices.csv",
       "sha256": "cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429",
       "size": 14675
@@ -43,73 +43,115 @@
   "nmt": [
     {
       "id": "nmt.envit5.meta.json",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/nmt.envit5.meta.json",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.envit5.meta.json",
       "dest": "nmt/envit5/meta.json",
       "sha256": "2bfe246458bbebea96f73ec197b3f720384ffd799279ed4913f6afeaed43b0d2",
       "size": 2143
     },
     {
       "id": "nmt.envit5.encoder_model.onnx",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/nmt.envit5.encoder_model.onnx",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.envit5.encoder_model.onnx",
       "dest": "nmt/envit5/encoder_model.onnx",
       "sha256": "ae3f6e2e0536184e0b20844816c1c4851c996366ba16a2e25c51edba2d82eaca",
       "size": 124127916
     },
     {
       "id": "nmt.envit5.decoder_model_merged.onnx",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/nmt.envit5.decoder_model_merged.onnx",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.envit5.decoder_model_merged.onnx",
       "dest": "nmt/envit5/decoder_model_merged.onnx",
-      "sha256": "a69339e0cc0bb806bf0f0a965f4c8c4828b94f426f8c493780b73203462d92b9",
+      "sha256": "28786462cfb3c25e967ac20f40d5a70165846b00380767cfaf5c834a2dbe34f1",
       "size": 191560982
     },
     {
       "id": "nmt.envit5.spiece.model",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/nmt.envit5.spiece.model",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.envit5.spiece.model",
       "dest": "nmt/envit5/spiece.model",
       "sha256": "3b4eda923bbac1726e8fda66254a8783ecc705be5577149ee8c98074efdb5de5",
       "size": 1102207
     },
     {
       "id": "nmt.hachimi-zh-vi.meta.json",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/nmt.hachimi-zh-vi.meta.json",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.hachimi-zh-vi.meta.json",
       "dest": "nmt/hachimi-zh-vi/meta.json",
       "sha256": "e39d8e2548cc6de3ccf09ec75fc78c947a890fa32d7cd33b6f5ac504127e3af0",
       "size": 630
     },
     {
       "id": "nmt.hachimi-zh-vi.encoder_model.onnx",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/nmt.hachimi-zh-vi.encoder_model.onnx",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.hachimi-zh-vi.encoder_model.onnx",
       "dest": "nmt/hachimi-zh-vi/encoder_model.onnx",
       "sha256": "5995350d03f43f8c01af06d8bbff3183aaaa4a1e3a2b6b6decbdabf64324c86f",
       "size": 46692096
     },
     {
       "id": "nmt.hachimi-zh-vi.decoder_model_merged.onnx",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/nmt.hachimi-zh-vi.decoder_model_merged.onnx",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.hachimi-zh-vi.decoder_model_merged.onnx",
       "dest": "nmt/hachimi-zh-vi/decoder_model_merged.onnx",
-      "sha256": "9a9d011a9c06480cfb7d435732ae2d52c678689c03c8c9cae99d0120dfc07eaa",
+      "sha256": "a47564c24c75663394f9eaa30f2f77652d009790975ec4ce71f24e7819860eab",
       "size": 35828104
     },
     {
       "id": "nmt.hachimi-zh-vi.source.spm",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/nmt.hachimi-zh-vi.source.spm",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.hachimi-zh-vi.source.spm",
       "dest": "nmt/hachimi-zh-vi/source.spm",
       "sha256": "d1557335c5892d2f33c6a4864f3ae598b235f705a713e32ca020b9fadb99a99e",
       "size": 606202
     },
     {
       "id": "nmt.hachimi-zh-vi.target.spm",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/nmt.hachimi-zh-vi.target.spm",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.hachimi-zh-vi.target.spm",
       "dest": "nmt/hachimi-zh-vi/target.spm",
       "sha256": "d1557335c5892d2f33c6a4864f3ae598b235f705a713e32ca020b9fadb99a99e",
       "size": 606202
     },
     {
       "id": "nmt.hachimi-zh-vi.vocab.json",
-      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24/nmt.hachimi-zh-vi.vocab.json",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.hachimi-zh-vi.vocab.json",
       "dest": "nmt/hachimi-zh-vi/vocab.json",
       "sha256": "7f7783a5b312550f9185a9f698d5f548aaae7af8e879af8a1405e4ea52f47237",
       "size": 589711
+    },
+    {
+      "id": "nmt.opus-mt-ja-en.meta.json",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.opus-mt-ja-en.meta.json",
+      "dest": "nmt/opus-mt-ja-en/meta.json",
+      "sha256": "9fead96aba0a03d40717b1fd5e1ed4ddfc44736ad027669b1404b157ee7c60b9",
+      "size": 1250
+    },
+    {
+      "id": "nmt.opus-mt-ja-en.encoder_model.onnx",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.opus-mt-ja-en.encoder_model.onnx",
+      "dest": "nmt/opus-mt-ja-en/encoder_model.onnx",
+      "sha256": "b4681beaee662a8241169800ba6e6c702d77d56134669fc27888ab0a6fabf38c",
+      "size": 50609705
+    },
+    {
+      "id": "nmt.opus-mt-ja-en.decoder_model_merged.onnx",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.opus-mt-ja-en.decoder_model_merged.onnx",
+      "dest": "nmt/opus-mt-ja-en/decoder_model_merged.onnx",
+      "sha256": "88298fb10f6c0c4dbcfa8588ec850dbf172e8221bed0218a261f9f4688e45f76",
+      "size": 88873669
+    },
+    {
+      "id": "nmt.opus-mt-ja-en.source.spm",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.opus-mt-ja-en.source.spm",
+      "dest": "nmt/opus-mt-ja-en/source.spm",
+      "sha256": "d0b5c3b10b5959f056ff2c86e2f2356129242ff1fc72d3a4a34d6a8c0eee4e57",
+      "size": 781853
+    },
+    {
+      "id": "nmt.opus-mt-ja-en.target.spm",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.opus-mt-ja-en.target.spm",
+      "dest": "nmt/opus-mt-ja-en/target.spm",
+      "sha256": "35d89c704e270d441fade716a3931d49c43179400682edcca7f180694982a2f6",
+      "size": 801883
+    },
+    {
+      "id": "nmt.opus-mt-ja-en.vocab.json",
+      "url": "https://github.com/thanhngochoang/image-generator-model/releases/download/voicetrans-models-2026.12.24-ja/nmt.opus-mt-ja-en.vocab.json",
+      "dest": "nmt/opus-mt-ja-en/vocab.json",
+      "sha256": "a1667b43d021e09c76f385101bd473f20b5691a12cdca7dda43e4a8daff20021",
+      "size": 1622775
     }
   ]
 }

@@ -140,6 +140,76 @@
     "draft": "Sư phụ, đệ tử biết sai rồi."
   },
   {
+    "id": "ja01",
+    "lang": "JA",
+    "text": "今日は天気がいいですね。",
+    "final": "Hôm nay trời đẹp, phải không?",
+    "draft": "Hôm nay trời đẹp, phải không?"
+  },
+  {
+    "id": "ja02",
+    "lang": "JA",
+    "text": "もうご飯を食べましたか？",
+    "final": "Em ăn gì chưa?",
+    "draft": "Anh ăn gì chưa?"
+  },
+  {
+    "id": "ja03",
+    "lang": "JA",
+    "text": "このプロジェクトは予定よりかなり遅れています。",
+    "final": "Dự án này chậm tiến độ quá.",
+    "draft": "Dự án này chậm tiến độ quá."
+  },
+  {
+    "id": "ja04",
+    "lang": "JA",
+    "text": "どうすればいいのか本当に分からない。",
+    "final": "Tôi thực sự không biết phải làm gì.",
+    "draft": "Tôi thực sự không biết phải làm gì."
+  },
+  {
+    "id": "ja05",
+    "lang": "JA",
+    "text": "急いで決めないで、もう少し考えた方がいいと思います。",
+    "final": "Đừng vội vàng, nhưng tôi nghĩ anh nên suy nghĩ thêm một chút.",
+    "draft": "Đừng vội vàng, tôi nghĩ anh nên suy nghĩ thêm một chút."
+  },
+  {
+    "id": "ja06",
+    "lang": "JA",
+    "text": "お前が裏で何をしているか、知らないとでも思っているのか。",
+    "final": "Anh nghĩ anh không biết mình đang làm gì ở hậu trường à?",
+    "draft": "Anh nghĩ anh không biết mình đang làm gì sau hậu trường à?"
+  },
+  {
+    "id": "ja07",
+    "lang": "JA",
+    "text": "ここのラーメンは本当に美味しいから、今度一緒に来よう。",
+    "final": "Món ramen này ngon lắm, nên lần sau tôi sẽ đi cùng cô.",
+    "draft": "Mì ramen này ngon lắm, nên lần sau cùng ăn nhé."
+  },
+  {
+    "id": "ja08",
+    "lang": "JA",
+    "text": "先生、すみませんでした。",
+    "final": "Sư phụ, con xin lỗi.",
+    "draft": "Thưa ngài, tôi xin lỗi."
+  },
+  {
+    "id": "ja09",
+    "lang": "JA",
+    "text": "ちょっと待って、まだ準備ができていないの。",
+    "final": "Khoan đã, tôi chưa sẵn sàng.",
+    "draft": "Chờ một chút, tôi chưa sẵn sàng."
+  },
+  {
+    "id": "ja10",
+    "lang": "JA",
+    "text": "コンピューターの電源を入れてください。",
+    "final": "Vui lòng bật máy tính lên.",
+    "draft": "Xin hãy bật máy tính lên."
+  },
+  {
     "id": "rf02_long_en",
     "lang": "EN",
     "text": "he was supposed to call me back an hour ago and I still haven't heard anything from him which is really starting to worry me because usually he always checks in when he arrives at the hotel especially after such a long and exhausting flight across the country",

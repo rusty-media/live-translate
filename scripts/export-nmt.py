@@ -195,7 +195,19 @@ def export_model(hf_id: str, dst: Path, files, max_bytes: int):
     src = Path(snapshot_download(hf_id, allow_patterns=["*.json", "*.spm", "*.model", "*.safetensors", "pytorch_model.bin", "*.txt"]))
     with tempfile.TemporaryDirectory() as tmp:
         tmp_p = Path(tmp)
-        export_onnx(str(src), tmp_p)
+        export_src = src
+        bin_path = src / "pytorch_model.bin"
+        if bin_path.exists() and not any(src.glob("*.safetensors")):
+            import torch
+            staged = tmp_p / "hf"
+            staged.mkdir()
+            for item in src.iterdir():
+                if item.name != "pytorch_model.bin":
+                    shutil.copy2(item, staged / item.name)
+            state = torch.load(bin_path, map_location="cpu", weights_only=False)
+            torch.save(state, staged / "pytorch_model.bin")
+            export_src = staged
+        export_onnx(str(export_src), tmp_p)
         quantize_and_merge(tmp_p, dst)
         for f in files:
             shutil.copy(tmp_p / f if (tmp_p / f).exists() else src / f, dst / f)
