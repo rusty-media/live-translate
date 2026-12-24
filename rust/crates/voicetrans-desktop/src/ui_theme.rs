@@ -189,6 +189,7 @@ impl ButtonKind {
     }
 }
 
+/// Fades and ignores clicks inside `Ui::add_enabled_ui(false, …)`.
 pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind) -> Response {
     let main = matches!(kind, ButtonKind::Primary | ButtonKind::Danger);
     let (fill, hover_fill, text) = kind.colors();
@@ -200,7 +201,7 @@ pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind) -> Response {
         vec2(galley.size().x + 24.0, 26.0)
     };
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, resp.enabled(), label));
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), ANIM_SECS);
     let mut fill = lerp_color(fill, hover_fill, hover);
     if resp.is_pointer_button_down_on() {

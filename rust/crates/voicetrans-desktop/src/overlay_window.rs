@@ -9,7 +9,7 @@ use voicetrans_core::session::UtteranceKind;
 use voicetrans_core::translate::{SourceLang, SourceMode};
 
 use crate::config::{AppConfig, BG_OPACITY_MAX, BG_OPACITY_MIN};
-use crate::model_manager::{self, EngineState};
+use crate::model_manager::{self, CacheStats, EngineState};
 use crate::pipeline::{self, PipelineEvent};
 use crate::platform;
 use crate::tray::{AppTray, TrayAction};
@@ -166,7 +166,27 @@ pub struct VoiceTransApp {
     settings_visible: bool,
     active_tab: MainTab,
     export_notice: Option<String>,
+    /// Measured when the Settings tab opens, after a cleanup and when a download starts or ends, not every frame.
+    cache_stats: CacheStats,
+    cache_measured_downloading: bool,
+    /// Outcome of the last cleanup: a message, or what could not be deleted.
+    cache_notice: Option<Result<String, String>>,
     float_viewport_id: ViewportId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheScope {
+    Temp,
+    All,
+}
+
+/// Decimal megabytes, as Finder and the download sizes use.
+fn format_mb(bytes: u64) -> String {
+    match bytes {
+        0 => "0 MB".to_owned(),
+        1..=99_999 => "< 0.1 MB".to_owned(),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
 }
 
 impl VoiceTransApp {
@@ -229,6 +249,9 @@ impl VoiceTransApp {
             settings_visible: true,
             active_tab: MainTab::Transcript,
             export_notice: None,
+            cache_stats: CacheStats::default(),
+            cache_measured_downloading: false,
+            cache_notice: None,
             float_viewport_id: float_viewport_id(),
         }
     }
@@ -260,9 +283,6 @@ impl VoiceTransApp {
     }
 
     fn start_download(&self) {
-        if let Ok(mut g) = self.engine_state.lock() {
-            *g = EngineState::Downloading { progress: 0.0, detail: "Đang chuẩn bị tải model…".into() };
-        }
         model_manager::spawn_download_missing(self.models_dir.clone(), self.engine_state.clone(), wake_ui);
     }
 
@@ -274,6 +294,32 @@ impl VoiceTransApp {
                 *g = if missing.is_empty() { EngineState::Ready } else { EngineState::Missing(missing) };
             }
         }
+    }
+
+    fn is_downloading(&self) -> bool {
+        self.engine_state.lock().is_ok_and(|g| matches!(*g, EngineState::Downloading { .. }))
+    }
+
+    fn measure_cache(&mut self) {
+        self.cache_measured_downloading = self.is_downloading();
+        self.cache_stats = model_manager::inspect_cache(&self.models_dir);
+    }
+
+    /// Frees disk space, unless the files are in use. Clearing everything leaves the engine `Missing`, so the
+    /// banner offers the download again.
+    fn clear_cache(&mut self, scope: CacheScope) {
+        let capturing = self.is_capturing_flag.load(Ordering::SeqCst);
+        if self.is_downloading() || (scope == CacheScope::All && capturing) {
+            return;
+        }
+        let result = match scope {
+            CacheScope::Temp => model_manager::clear_temp_cache(&self.models_dir),
+            CacheScope::All => model_manager::clear_all_models_cache(&self.models_dir),
+        };
+        self.cache_notice = Some(result.map(|freed| format!("Đã giải phóng {}.", format_mb(freed))));
+        self.refresh_engine_state();
+        self.measure_cache();
+        wake_ui();
     }
 
     fn toggle_capture(&mut self) {
@@ -656,6 +702,8 @@ impl VoiceTransApp {
                     self.active_tab = tabs[i];
                     if self.active_tab == MainTab::Settings {
                         self.refresh_engine_state();
+                        self.measure_cache();
+                        self.cache_notice = None;
                     }
                 }
                 ui.add_space(8.0);
@@ -779,6 +827,8 @@ impl VoiceTransApp {
             ui.add_space(10.0);
             self.render_translation_card(ui, snapshot);
             ui.add_space(10.0);
+            self.render_storage_card(ui);
+            ui.add_space(10.0);
             self.render_monitor_card(ui, snapshot);
             ui.add_space(10.0);
             ui_theme::card(ui, Some("Ứng dụng"), |ui| {
@@ -884,10 +934,66 @@ impl VoiceTransApp {
                     ui_theme::check_item(ui, label, ok);
                 }
             });
+        });
+    }
+
+    fn render_storage_card(&mut self, ui: &mut egui::Ui) {
+        let downloading = self.is_downloading();
+        if downloading != self.cache_measured_downloading {
+            self.measure_cache();
+        }
+        let capturing = self.is_capturing_flag.load(Ordering::SeqCst);
+        let stats = self.cache_stats;
+        let mut clear = None;
+        ui_theme::card(ui, Some("Lưu trữ & Cache"), |ui| {
+            let title = format!("File tạm: {}", format_mb(stats.temp_bytes));
+            let hint = if downloading {
+                "Đang tải model, hãy đợi tải xong."
+            } else {
+                "Phần tải dở và file nén. Không ảnh hưởng model đang dùng."
+            };
+            ui_theme::row(ui, &title, Some(hint), |ui| {
+                ui.add_enabled_ui(stats.temp_bytes > 0 && !downloading, |ui| {
+                    if ui_theme::button(ui, "Dọn dẹp cache tạm", ButtonKind::Secondary).clicked() {
+                        clear = Some(CacheScope::Temp);
+                    }
+                });
+            });
+            ui_theme::separator(ui);
+
+            let title = format!("Dung lượng mô hình: {}", format_mb(stats.models_bytes));
+            let hint = if downloading {
+                "Đang tải model, hãy đợi tải xong.".to_owned()
+            } else if capturing {
+                "Dừng thu âm trước khi xóa.".to_owned()
+            } else if stats.engine_bytes > 0 {
+                format!("Cần tải lại để dùng tiếp. Giữ lại engine ({}).", format_mb(stats.engine_bytes))
+            } else {
+                "Cần tải lại để dùng tiếp.".to_owned()
+            };
+            ui_theme::row(ui, &title, Some(&hint), |ui| {
+                ui.add_enabled_ui(stats.removable_bytes() > 0 && !downloading && !capturing, |ui| {
+                    if ui_theme::button(ui, "Xóa toàn bộ mô hình & cache", ButtonKind::Destructive).clicked() {
+                        clear = Some(CacheScope::All);
+                    }
+                });
+            });
+            ui_theme::separator(ui);
+
             let path = self.models_dir.display().to_string();
             ui.add(egui::Label::new(RichText::new(&path).size(11.5).color(TEXT_SECONDARY)).truncate())
                 .on_hover_text(path);
+            if let Some(notice) = &self.cache_notice {
+                let (text, color) = match notice {
+                    Ok(text) => (text, TEXT_PRIMARY),
+                    Err(text) => (text, TEXT_DANGER),
+                };
+                ui.label(RichText::new(text).size(12.0).color(color));
+            }
         });
+        if let Some(scope) = clear {
+            self.clear_cache(scope);
+        }
     }
 
     fn render_monitor_card(&self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
@@ -1593,6 +1699,9 @@ mod main_window_tests {
             settings_visible: true,
             active_tab: MainTab::Transcript,
             export_notice: None,
+            cache_stats: CacheStats::default(),
+            cache_measured_downloading: false,
+            cache_notice: None,
             float_viewport_id: float_viewport_id(),
         };
         app.shared.lock().unwrap().is_capturing = false;
@@ -1622,6 +1731,125 @@ mod main_window_tests {
             }
             assert_eq!(delay, std::time::Duration::MAX, "{tab:?} keeps repainting");
         }
+    }
+
+    const CLEAR_TEMP: &str = "Dọn dẹp cache tạm";
+    const CLEAR_ALL: &str = "Xóa toàn bộ mô hình & cache";
+
+    fn app_with_models(name: &str) -> VoiceTransApp {
+        let dir = std::env::temp_dir().join(format!("voicetrans-ui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nmt")).unwrap();
+        std::fs::write(dir.join("nmt/model.onnx"), vec![0u8; 2_500_000]).unwrap();
+        std::fs::write(dir.join("nmt/model.tmp"), vec![0u8; 500_000]).unwrap();
+        let mut app = app(false);
+        app.models_dir = dir;
+        app.active_tab = MainTab::Settings;
+        app.measure_cache();
+        app
+    }
+
+    /// Draws the storage card in the window's width, and returns every text with its place.
+    fn storage_card(app: &mut VoiceTransApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 400.0))),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.render_storage_card(ui));
+        });
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Clicks `label` and returns the texts on the card afterwards.
+    fn click(app: &mut VoiceTransApp, label: &str) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ui_theme::install_fonts(&ctx, Vec::new());
+        ui_theme::apply_theme(&ctx);
+        storage_card(app, &ctx, Vec::new());
+        let texts = storage_card(app, &ctx, Vec::new());
+        let pos = texts.iter().find(|(t, _)| t == label).expect(label).1.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        storage_card(app, &ctx, vec![egui::Event::PointerMoved(pos), press(true)]);
+        storage_card(app, &ctx, vec![press(false)]);
+        storage_card(app, &ctx, Vec::new()).into_iter().map(|(t, _)| t).collect()
+    }
+
+    #[test]
+    fn clearing_temp_files_keeps_the_models() {
+        let mut app = app_with_models("temp");
+        let texts = click(&mut app, CLEAR_TEMP);
+        assert!(texts.iter().any(|t| t == "Đã giải phóng 0.5 MB."), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "File tạm: 0 MB"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Dung lượng mô hình: 2.5 MB"), "{texts:?}");
+        assert!(app.models_dir.join("nmt/model.onnx").exists());
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_everything_asks_for_the_download_again() {
+        let mut app = app_with_models("all");
+        let texts = click(&mut app, CLEAR_ALL);
+        assert!(texts.iter().any(|t| t == "Đã giải phóng 3.0 MB."), "{texts:?}");
+        assert!(!app.models_dir.join("nmt").exists());
+        assert!(matches!(*app.engine_state.lock().unwrap(), EngineState::Missing(_)));
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
+    }
+
+    #[test]
+    fn files_in_use_cannot_be_cleared() {
+        let mut app = app_with_models("busy");
+        let tmp = app.models_dir.join("nmt/model.tmp");
+        let model = app.models_dir.join("nmt/model.onnx");
+
+        app.is_capturing_flag.store(true, Ordering::SeqCst);
+        click(&mut app, CLEAR_ALL);
+        app.clear_cache(CacheScope::All);
+        assert!(model.exists() && tmp.exists());
+
+        app.is_capturing_flag.store(false, Ordering::SeqCst);
+        *app.engine_state.lock().unwrap() = EngineState::Downloading { progress: 0.5, detail: String::new() };
+        for (label, scope) in [(CLEAR_TEMP, CacheScope::Temp), (CLEAR_ALL, CacheScope::All)] {
+            click(&mut app, label);
+            app.clear_cache(scope);
+        }
+        assert!(model.exists() && tmp.exists());
+        assert!(app.cache_notice.is_none());
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
+    }
+
+    #[test]
+    fn the_storage_card_fits_the_window() {
+        let mut app = app_with_models("fit");
+        let ctx = egui::Context::default();
+        ui_theme::install_fonts(&ctx, Vec::new());
+        ui_theme::apply_theme(&ctx);
+        storage_card(&mut app, &ctx, Vec::new());
+        let texts = storage_card(&mut app, &ctx, Vec::new());
+        for (i, (a, ra)) in texts.iter().enumerate() {
+            assert!(ra.left() >= 0.0 && ra.right() <= 560.0, "{a} at {ra:?}");
+            for (b, rb) in &texts[i + 1..] {
+                assert!(!ra.shrink(1.0).intersects(rb.shrink(1.0)), "{a} {ra:?} overlaps {b} {rb:?}");
+            }
+            if let Some((_, title)) = texts.iter().find(|(t, _)| t.starts_with("File tạm")) {
+                if a == CLEAR_TEMP {
+                    assert!((ra.center().y - title.bottom()).abs() < 12.0, "button {ra:?} off its row {title:?}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
     }
 }
 
