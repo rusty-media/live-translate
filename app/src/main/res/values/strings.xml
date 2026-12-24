@@ -184,4 +184,7 @@
     <string name="model_download_error_network">Không tải được mô hình. Hãy kiểm tra kết nối mạng rồi thử lại.</string>
     <string name="model_download_error_storage">Không đủ bộ nhớ trống. Cần thêm khoảng %1$s.</string>
     <string name="model_download_error_corrupt">Tệp tải về bị lỗi. Hãy thử lại.</string>
+    <string name="settings_models_header">Model</string>
+    <string name="settings_shared_models">Dùng chung model với app khác</string>
+    <string name="settings_shared_models_hint">Bật \"Quyền truy cập mọi tệp\" để các app của bạn dùng chung một bản model (khoảng 650 MB) trong thư mục SharedModels. Không bật thì app vẫn lấy model từ app khác thay vì tải lại, nhưng mỗi app giữ một bản riêng.</string>
 </resources>

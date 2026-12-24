@@ -184,4 +184,7 @@
     <string name="model_download_error_network">Couldn\'t download the models. Check your connection and try again.</string>
     <string name="model_download_error_storage">Not enough free storage. About %1$s more is needed.</string>
     <string name="model_download_error_corrupt">The downloaded file is damaged. Please try again.</string>
+    <string name="settings_models_header">Models</string>
+    <string name="settings_shared_models">Share models with other apps</string>
+    <string name="settings_shared_models_hint">Turn on \"All files access\" so your apps use one copy of the models (about 650 MB) in the SharedModels folder. Without it the app still takes the models from your other apps instead of downloading them, but each app keeps its own copy.</string>
 </resources>
