@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use voicetrans_core::overlay::{HoldDragAction, HoldDragState, HoldDragStateMachine};
 
 extern "C" {
-    fn vt_window_disable_shadow(title: *const c_char);
+    fn vt_window_float_everywhere(title: *const c_char) -> i32;
+    fn vt_float_creation_begin();
+    fn vt_float_creation_end();
     fn vt_mouse_state(x: *mut f64, y: *mut f64) -> i32;
 }
 
@@ -21,12 +23,24 @@ static POLLER: OnceLock<std::thread::Thread> = OnceLock::new();
 /// The float sub on screen: left, top, right, bottom, in points.
 pub type WindowRect = (i32, i32, i32, i32);
 
-/// Main thread only.
-pub fn disable_shadow(title: &str) {
-    if let Ok(title) = CString::new(title) {
-        // SAFETY: a valid C string, only read during the call.
-        unsafe { vt_window_disable_shadow(title.as_ptr()) }
-    }
+/// Keeps the float sub over everything, full-screen apps included, on every Space and monitor. Returns whether its
+/// window exists yet; repeating it is cheap. Main thread only.
+pub fn float_everywhere(title: &str) -> bool {
+    let Ok(title) = CString::new(title) else { return false };
+    // SAFETY: a valid C string, only read during the call.
+    unsafe { vt_window_float_everywhere(title.as_ptr()) != 0 }
+}
+
+/// Call before the float sub's window is created, and [`end_float_creation`] once it exists: only then does macOS
+/// let it over other apps' full-screen windows. Main thread only.
+pub fn begin_float_creation() {
+    // SAFETY: no arguments; called on the main thread.
+    unsafe { vt_float_creation_begin() }
+}
+
+pub fn end_float_creation() {
+    // SAFETY: as above.
+    unsafe { vt_float_creation_end() }
 }
 
 pub fn set_window_rect(rect: WindowRect) {

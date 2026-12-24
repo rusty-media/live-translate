@@ -205,11 +205,34 @@ pub fn start_audio_capture(
     })
 }
 
-/// Called from the float sub's own viewport, once its window exists.
-pub fn init_float_overlay_window(ctx: &egui::Context, _title: &str, locked: bool) {
-    #[cfg(target_os = "macos")]
-    super::macos_hold::disable_shadow(_title);
+/// Called from the float sub's own viewport. Returns whether its window was there to set up; if not, call again.
+pub fn init_float_overlay_window(ctx: &egui::Context, title: &str, locked: bool) -> bool {
     set_float_locked(ctx, locked);
+    keep_float_on_top(title)
+}
+
+/// Call right before the float sub's window is created (on the UI thread), then [`end_float_creation`].
+pub fn begin_float_creation() {
+    #[cfg(target_os = "macos")]
+    super::macos_hold::begin_float_creation();
+}
+
+/// Call once the window exists.
+pub fn end_float_creation(_title: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos_hold::float_everywhere(_title);
+        super::macos_hold::end_float_creation();
+    }
+}
+
+/// Re-applies "above everything, everywhere" to the float sub; cheap when nothing changed it. Returns whether its
+/// window exists.
+pub fn keep_float_on_top(_title: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    return super::macos_hold::float_everywhere(_title);
+    #[cfg(not(target_os = "macos"))]
+    true
 }
 
 /// Locked, the float sub lets clicks through. Addressed to the float sub: this is called from the main window too.
@@ -246,8 +269,8 @@ pub fn is_hold_dragging() -> bool {
 
 pub fn stop_hooks() {}
 
-pub fn init_settings_window(_title: &str) {}
+pub fn init_main_window(_title: &str) {}
 
-pub fn show_settings_window_native() {}
+pub fn show_main_window_native() {}
 
-pub fn hide_settings_window_native() {}
+pub fn hide_main_window_native() {}
