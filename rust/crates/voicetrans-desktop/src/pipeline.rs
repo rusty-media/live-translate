@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use voicetrans_core::denoise::Denoiser;
+use voicetrans_core::denoise::{Denoiser, ProcessedAudio};
 use voicetrans_core::nmt::engine::TranslateMode;
 use voicetrans_core::nmt::translator::{
     onnx_loader, LangEngineState, NmtTranslator, StateListener, DEFAULT_IDLE_UNLOAD,
@@ -252,20 +252,27 @@ struct NoiseFilter {
 }
 
 impl NoiseFilter {
-    /// Appends `chunk` to `out`, denoised if `on`.
-    fn feed(&mut self, chunk: &[f32], on: bool, out: &mut Vec<f32>) {
+    /// Appends `chunk` to both versions in `out`: filtered if `on`, else the raw samples in both.
+    fn feed(&mut self, chunk: &[f32], on: bool, out: &mut ProcessedAudio) {
+        let mut append = |speech: &[f32], for_vad: &[f32]| {
+            out.speech.extend_from_slice(speech);
+            out.for_vad.extend_from_slice(for_vad);
+        };
         if on {
-            out.extend(self.denoiser.get_or_insert_with(Denoiser::new).process(chunk));
+            let audio = self.denoiser.get_or_insert_with(Denoiser::new).process_split(chunk);
+            append(&audio.speech, &audio.for_vad);
         } else {
             if let Some(mut denoiser) = self.denoiser.take() {
-                out.extend(denoiser.flush());
+                let tail = denoiser.flush();
+                append(&tail.speech, &tail.for_vad);
             }
-            out.extend_from_slice(chunk);
+            append(chunk, chunk);
         }
     }
 }
 
-/// Audio → noise filter → VAD → segmenter → SenseVoice (offline ASR) on this thread; each Final is emitted untranslated and queued for the
+/// Audio → noise filter → VAD (denoised audio) → segmenter → SenseVoice (offline ASR; both hear the audio that is only
+/// high-passed) on this thread; each Final is emitted untranslated and queued for the
 /// translation worker (Vietnamese, offline, through the shared core). The source language of a Final is
 /// `source_mode`'s fixed language, or detected from the text in `Auto`. The mode is fixed for the pipeline's
 /// lifetime: the app restarts the pipeline when the user changes it. `noise_suppression` is read for every chunk, so
@@ -338,7 +345,7 @@ pub fn spawn_asr_translate_pipeline(
         };
 
         let lang_det = CjkRatioLanguageDetector;
-        let mut pcm_ring: Vec<f32> = Vec::with_capacity(16000);
+        let mut pcm_ring = ProcessedAudio::default();
         let mut noise_filter = NoiseFilter::default();
         let mut segmenter = Segmenter::new(SegmenterConfig::default());
         let mut last_partial = String::new();
@@ -403,12 +410,13 @@ pub fn spawn_asr_translate_pipeline(
                 noise_filter.feed(&more, denoise, &mut pcm_ring);
             }
 
-            while pcm_ring.len() >= 512 {
-                let frame: Vec<f32> = pcm_ring.drain(..512).collect();
+            while pcm_ring.speech.len() >= 512 {
+                let frame: Vec<f32> = pcm_ring.speech.drain(..512).collect();
+                let vad_frame: Vec<f32> = pcm_ring.for_vad.drain(..512).collect();
                 let is_speech = if let Some(v) = vad.as_mut() {
-                    v.is_speech(&frame).unwrap_or_else(|_| rms_energy(&frame) > 0.012)
+                    v.is_speech(&vad_frame).unwrap_or_else(|_| rms_energy(&vad_frame) > 0.012)
                 } else {
-                    rms_energy(&frame) > 0.012
+                    rms_energy(&vad_frame) > 0.012
                 };
                 let was_in_speech = segmenter.in_speech();
                 let event = segmenter.push(&frame, is_speech);
@@ -797,20 +805,23 @@ mod tests {
     #[test]
     fn the_noise_filter_can_be_switched_without_losing_audio() {
         let audio: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.17).sin() * 0.3).collect();
-        let (mut filter, mut out) = (NoiseFilter::default(), Vec::new());
+        let (mut filter, mut out) = (NoiseFilter::default(), ProcessedAudio::default());
         filter.feed(&audio, false, &mut out);
-        assert!(out == audio, "off: the audio passes untouched");
+        assert!(out.speech == audio && out.for_vad == audio, "off: the audio passes untouched");
 
         // On: the denoiser runs. Off again: its tail comes first, then the untouched audio.
-        let (mut on, mut off) = (Vec::new(), Vec::new());
+        let (mut on, mut off) = (ProcessedAudio::default(), ProcessedAudio::default());
         filter.feed(&audio, true, &mut on);
         filter.feed(&audio, false, &mut off);
         let mut denoiser = Denoiser::new();
-        assert!(on == denoiser.process(&audio));
-        assert!(off == [denoiser.flush(), audio.clone()].concat());
+        assert!(on == denoiser.process_split(&audio));
+        assert!(on.speech != on.for_vad, "the VAD gets its own version");
+        let tail = denoiser.flush();
+        assert!(off.speech == [tail.speech, audio.clone()].concat());
+        assert!(off.for_vad == [tail.for_vad, audio.clone()].concat());
 
         // On again: nothing is left of the earlier audio.
-        let mut again = Vec::new();
+        let mut again = ProcessedAudio::default();
         filter.feed(&audio, true, &mut again);
         assert!(again == on);
     }

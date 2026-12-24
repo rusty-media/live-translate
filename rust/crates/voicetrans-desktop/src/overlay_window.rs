@@ -1102,7 +1102,7 @@ impl VoiceTransApp {
         ui_theme::card(ui, Some("Âm thanh"), |ui| {
             let mut on = snapshot.config.noise_suppression;
             let title = "Lọc nhiễu & tách tạp âm";
-            let hint = "Cắt tạp âm nền và tiếng ù tần số thấp trước khi nhận diện (RNNoise)";
+            let hint = "Cắt ù < 80 Hz và lọc tạp âm cho VAD trước khi nhận diện";
             ui_theme::row(ui, title, Some(hint), |ui| {
                 if ui_theme::switch(ui, &mut on, title) {
                     self.set_noise_suppression(on);

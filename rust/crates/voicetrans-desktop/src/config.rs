@@ -28,7 +28,7 @@ pub struct AppConfig {
     pub overlay_position: Option<SavedOverlayPosition>,
     #[serde(default = "default_true")]
     pub minimize_to_tray_on_close: bool,
-    /// Remove background noise and low-frequency hum before speech recognition.
+    /// Remove low-frequency hum before speech recognition, and background noise from what the VAD hears.
     #[serde(default = "default_true")]
     pub noise_suppression: bool,
 }

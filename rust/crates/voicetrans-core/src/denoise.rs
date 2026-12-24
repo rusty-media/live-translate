@@ -1,5 +1,7 @@
-//! Noise suppression for 16 kHz mono speech, run before the VAD and the segmenter: a high-pass filter removes DC,
-//! hum and rumble, then RNNoise (`nnnoiseless`, pure Rust, weights built in) removes background noise.
+//! Noise suppression for 16 kHz mono speech, run before the VAD and the segmenter. It has two outputs
+//! ([`ProcessedAudio`]): a high-pass filter removes DC, hum and rumble, and that is what the recognizer hears;
+//! RNNoise (`nnnoiseless`, pure Rust, weights built in) then removes background noise for the VAD only, because its
+//! artifacts make SenseVoice worse while the VAD needs the noise gone to tell speech from it.
 //!
 //! RNNoise works on 10 ms frames at 48 kHz, so each 160-sample frame is resampled by exactly 3 on the way in and
 //! out. The result is mixed with a little of the high-passed original, which keeps weak consonants audible.
@@ -12,7 +14,7 @@ use nnnoiseless::DenoiseState;
 use crate::segmenter::SAMPLE_RATE;
 
 const HIGH_PASS_HZ: f32 = 80.0;
-/// Share of the denoised signal in the output; the rest is the high-passed original.
+/// Share of the denoised signal in [`ProcessedAudio::for_vad`]; the rest is the high-passed original.
 const WET: f32 = 0.88;
 
 const RATIO: usize = 3;
@@ -82,10 +84,20 @@ fn low_pass_taps() -> [f32; FIR_TAPS] {
     taps
 }
 
+/// One stretch of audio in two versions of equal length, sample-aligned with each other: a VAD verdict on a piece of
+/// `for_vad` holds for the same piece of `speech`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProcessedAudio {
+    /// High-passed at 80 Hz and otherwise untouched: for the segmenter and the recognizer.
+    pub speech: Vec<f32>,
+    /// `speech` with the background noise suppressed: for the VAD only.
+    pub for_vad: Vec<f32>,
+}
+
 /// Streaming noise suppressor for one 16 kHz mono stream in `[-1.0, 1.0]`.
 ///
-/// [`process`](Self::process) takes chunks of any size and returns as many samples as it got, delayed by
-/// [`LATENCY`](Self::LATENCY); a new stream starts with that many near-silent samples.
+/// [`process_split`](Self::process_split) takes chunks of any size and returns as many samples as it got, both
+/// outputs delayed by [`LATENCY`](Self::LATENCY); a new stream starts with that many near-silent samples.
 pub struct Denoiser {
     high_pass: HighPass,
     taps: [f32; FIR_TAPS],
@@ -95,7 +107,8 @@ pub struct Denoiser {
     /// The end of the previous frames, then the denoised 48 kHz frame.
     down: Vec<f32>,
     dry: VecDeque<f32>,
-    out: VecDeque<f32>,
+    out_speech: VecDeque<f32>,
+    out_vad: VecDeque<f32>,
 }
 
 impl Default for Denoiser {
@@ -117,7 +130,8 @@ impl Denoiser {
             down: vec![0.0; DOWN_HISTORY + FRAME_48K],
             dry: VecDeque::from(vec![0.0; WET_DELAY]),
             // One frame ahead, so a chunk that does not complete a frame still gets its samples.
-            out: VecDeque::from(vec![0.0; FRAME_16K]),
+            out_speech: VecDeque::from(vec![0.0; FRAME_16K]),
+            out_vad: VecDeque::from(vec![0.0; FRAME_16K]),
         }
     }
 
@@ -126,8 +140,8 @@ impl Denoiser {
         *self = Self::new();
     }
 
-    /// Denoises the next chunk; the result has exactly `samples.len()` finite samples in `[-1.0, 1.0]`.
-    pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+    /// Processes the next chunk; each output has exactly `samples.len()` finite samples in `[-1.0, 1.0]`.
+    pub fn process_split(&mut self, samples: &[f32]) -> ProcessedAudio {
         for &s in samples {
             // A NaN would stay in the filters and the network for good.
             let s = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
@@ -138,12 +152,15 @@ impl Denoiser {
                 self.process_frame();
             }
         }
-        self.out.drain(..samples.len()).collect()
+        ProcessedAudio {
+            speech: self.out_speech.drain(..samples.len()).collect(),
+            for_vad: self.out_vad.drain(..samples.len()).collect(),
+        }
     }
 
     /// Ends the stream: returns the last [`LATENCY`](Self::LATENCY) samples still inside, and resets.
-    pub fn flush(&mut self) -> Vec<f32> {
-        let tail = self.process(&[0.0; Self::LATENCY]);
+    pub fn flush(&mut self) -> ProcessedAudio {
+        let tail = self.process_split(&[0.0; Self::LATENCY]);
         self.reset();
         tail
     }
@@ -169,7 +186,8 @@ impl Denoiser {
             let wet = window.iter().zip(&self.taps).map(|(x, t)| x * t).sum::<f32>() / PCM_SCALE;
             let dry = self.dry.pop_front().unwrap_or(0.0);
             let mixed = WET * wet + (1.0 - WET) * dry;
-            self.out.push_back(if mixed.is_finite() { mixed.clamp(-1.0, 1.0) } else { 0.0 });
+            self.out_speech.push_back(dry.clamp(-1.0, 1.0)); // the high-pass overshoots on loud steps
+            self.out_vad.push_back(if mixed.is_finite() { mixed.clamp(-1.0, 1.0) } else { 0.0 });
         }
     }
 }
@@ -179,6 +197,13 @@ mod tests {
     use super::*;
 
     const RATE: usize = SAMPLE_RATE as usize;
+
+    impl Denoiser {
+        /// The denoised output alone.
+        fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+            self.process_split(samples).for_vad
+        }
+    }
 
     fn sine(hz: f32, amplitude: f32, len: usize) -> Vec<f32> {
         (0..len).map(|i| amplitude * (2.0 * PI * hz * i as f32 / RATE as f32).sin()).collect()
@@ -282,6 +307,41 @@ mod tests {
     }
 
     #[test]
+    fn speech_keeps_the_1_khz_band_while_for_vad_loses_the_noise() {
+        for (name, noise) in [("white", white(0.05, 4 * RATE)), ("pink", pink(0.05, 4 * RATE))] {
+            let out = Denoiser::new().process_split(&noise);
+            let (speech, for_vad) = (rms(&out.speech[RATE..]), rms(&out.for_vad[RATE..]));
+            assert!(for_vad < 0.35 * speech, "{name}: for_vad {for_vad}, speech {speech}");
+
+            let input = mix(&sine(1000.0, 0.3, 4 * RATE), &noise);
+            let speech = Denoiser::new().process_split(&input).speech;
+            let kept = amplitude_at(&speech[RATE..], 1000.0) / amplitude_at(&input[RATE..], 1000.0);
+            assert!((kept - 1.0).abs() < 0.01, "{name}: 1 kHz kept at {kept}");
+        }
+    }
+
+    /// `speech` is exactly the high-passed input, `LATENCY` later, so it lines up with `for_vad` (whose lag
+    /// `the_output_lags_by_exactly_the_latency` checks). Chunk sizes and the flush do not change that.
+    #[test]
+    fn speech_is_the_high_passed_input_delayed_by_the_latency() {
+        let input = mix(&sine(440.0, 0.4, RATE), &white(0.1, RATE));
+        let mut hp = HighPass::new(HIGH_PASS_HZ, RATE as f32);
+        let mut expected = vec![0.0; Denoiser::LATENCY];
+        expected.extend(input.iter().map(|&s| hp.next(s)));
+        for size in [1, 512, 1600] {
+            let mut denoiser = Denoiser::new();
+            let mut speech = Vec::new();
+            for chunk in input.chunks(size) {
+                let out = denoiser.process_split(chunk);
+                assert_eq!((out.speech.len(), out.for_vad.len()), (chunk.len(), chunk.len()));
+                speech.extend(out.speech);
+            }
+            speech.extend(denoiser.flush().speech);
+            assert!(speech == expected, "chunks of {size}");
+        }
+    }
+
+    #[test]
     fn any_chunk_size_returns_as_many_samples_and_the_same_audio() {
         let input = mix(&sine(440.0, 0.4, RATE / 2), &white(0.1, RATE / 2));
         let whole = Denoiser::new().process(&input);
@@ -308,8 +368,8 @@ mod tests {
         }
         let mut denoiser = Denoiser::new();
         for x in [input, vec![0.0; RATE], sine(300.0, 0.3, RATE)] {
-            let out = denoiser.process(&x);
-            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            let out = denoiser.process_split(&x);
+            assert!(out.speech.iter().chain(&out.for_vad).all(|s| s.is_finite() && s.abs() <= 1.0));
         }
     }
 
@@ -351,7 +411,7 @@ mod tests {
         denoiser.reset();
         assert!(denoiser.process(&input) == first, "state survived the reset");
 
-        let tail = denoiser.flush();
+        let tail = denoiser.flush().for_vad;
         let padded = Denoiser::new().process(&[&input[..], &[0.0; Denoiser::LATENCY]].concat());
         assert!(tail == padded[input.len()..], "the end of the audio is lost");
         assert!(rms(&tail) > 0.01);

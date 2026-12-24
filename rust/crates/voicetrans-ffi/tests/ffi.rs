@@ -10,7 +10,8 @@ use voicetrans_core::nmt::translator::EngineLoader;
 use voicetrans_core::nmt::{TextEngine, TranslateMode};
 use voicetrans_core::translate::SourceLang;
 use voicetrans_ffi::{
-    EngineStateListener, FfiError, FfiLangState, FfiSourceLang, FfiTranslateMode, FfiTranslator,
+    EngineStateListener, FfiError, FfiLangState, FfiNoiseFilter, FfiSourceLang, FfiTranslateMode,
+    FfiTranslator,
 };
 
 const LONG: Duration = Duration::from_secs(600);
@@ -283,4 +284,43 @@ fn japanese_uses_both_engines_and_reports_each_state() {
     }
     translator.close();
     assert_eq!(fakes.drops.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn noise_filter_splits_the_audio_and_starts_over_after_reset_and_flush() {
+    // White noise (xorshift) on a DC offset, in 100 ms chunks like Android's capture.
+    let mut state = 0x2545_F491u32;
+    let input: Vec<f32> = (0..64_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            0.2 + 0.05 * (state as f32 / u32::MAX as f32 * 2.0 - 1.0)
+        })
+        .collect();
+    let filter = FfiNoiseFilter::new();
+    let run = || {
+        let (mut speech, mut for_vad) = (Vec::new(), Vec::new());
+        for chunk in input.chunks(1600) {
+            let out = filter.process(chunk.to_vec());
+            assert_eq!((out.speech.len(), out.for_vad.len()), (chunk.len(), chunk.len()));
+            speech.extend(out.speech);
+            for_vad.extend(out.for_vad);
+        }
+        (speech, for_vad)
+    };
+    let first = run();
+    let rms = |x: &[f32]| (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt();
+    // From 2 s on: RNNoise needs a moment to settle after the DC step at the start.
+    let (speech, for_vad) = (rms(&first.0[32_000..]), rms(&first.1[32_000..]));
+    eprintln!("speech {speech}, for_vad {for_vad}");
+    // The noise alone has an RMS of 0.05 / sqrt(3) = 0.029: the DC is gone, the noise stays for the recognizer.
+    assert!((0.025..0.031).contains(&speech), "speech {speech}");
+    assert!(for_vad < 0.35 * speech, "for_vad {for_vad}, speech {speech}");
+
+    filter.reset();
+    assert!(run() == first, "state survived the reset");
+    let tail = filter.flush();
+    assert_eq!((tail.speech.len(), tail.for_vad.len()), (384, 384));
+    assert!(run() == first, "flush must reset");
 }

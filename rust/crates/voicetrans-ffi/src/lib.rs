@@ -389,6 +389,58 @@ impl FfiSegmenter {
     }
 }
 
+/// One chunk after [`FfiNoiseFilter`], in two sample-aligned versions of equal length.
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+pub struct FfiProcessedAudio {
+    /// High-passed at 80 Hz: for the segmenter and the recognizer.
+    pub speech: Vec<f32>,
+    /// Background noise suppressed too: for the VAD only.
+    pub for_vad: Vec<f32>,
+}
+
+impl From<voicetrans_core::denoise::ProcessedAudio> for FfiProcessedAudio {
+    fn from(audio: voicetrans_core::denoise::ProcessedAudio) -> Self {
+        FfiProcessedAudio { speech: audio.speech, for_vad: audio.for_vad }
+    }
+}
+
+/// The shared noise filter (`voicetrans_core::denoise`), so Android hears speech exactly like the desktop. Its
+/// output lags 24 ms behind the input. One stream at a time: `reset` before a new one. Not meant for concurrent use
+/// (a mutex guards it anyway).
+#[derive(uniffi::Object)]
+pub struct FfiNoiseFilter {
+    inner: std::sync::Mutex<voicetrans_core::denoise::Denoiser>,
+}
+
+#[uniffi::export]
+impl FfiNoiseFilter {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(FfiNoiseFilter { inner: Default::default() })
+    }
+
+    /// Filters the next chunk (16 kHz mono, any size); both versions are as long as `samples`.
+    pub fn process(&self, samples: Vec<f32>) -> FfiProcessedAudio {
+        let mut filter = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        catch_unwind(AssertUnwindSafe(|| filter.process_split(&samples).into())).unwrap_or_else(|_| {
+            // Unfiltered audio is better than none.
+            filter.reset();
+            FfiProcessedAudio { speech: samples.clone(), for_vad: samples }
+        })
+    }
+
+    /// The input ended: the last 24 ms still inside the filter. Resets it.
+    pub fn flush(&self) -> FfiProcessedAudio {
+        let mut filter = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        catch_unwind(AssertUnwindSafe(|| filter.flush().into())).unwrap_or_default()
+    }
+
+    /// Forgets the stream so far.
+    pub fn reset(&self) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).reset();
+    }
+}
+
 #[cfg(test)]
 mod segmenter_tests {
     use super::*;

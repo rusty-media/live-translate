@@ -7,6 +7,8 @@ import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import io.github.thanhngochoang.voicetrans.core.ffi.FfiNoiseFilter
+import io.github.thanhngochoang.voicetrans.core.ffi.FfiProcessedAudio
 import io.github.thanhngochoang.voicetrans.core.ffi.FfiSegmentEvent
 import io.github.thanhngochoang.voicetrans.core.ffi.FfiSegmenter
 import java.io.File
@@ -23,8 +25,9 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 
 /**
- * Silero VAD → the shared Rust segmenter (`voicetrans_core::segmenter`, the same code the desktop app runs) →
- * SenseVoice (sherpa-onnx offline recognizer, int8, cased and punctuated text).
+ * The shared Rust noise filter → Silero VAD → the shared Rust segmenter (`voicetrans_core::denoise` and `::segmenter`,
+ * the same code the desktop app runs) → SenseVoice (sherpa-onnx offline recognizer, int8, cased and punctuated text).
+ * Only the VAD hears the denoised audio; the segmenter and SenseVoice get the audio that is only high-passed at 80 Hz.
  *
  * SenseVoice has no streaming mode: while a sentence is being spoken the segmenter asks for a re-decode of its
  * newest audio every second (a [AsrEvent.Partial]); after a 0.5 s pause (or 10 s of speech) it hands over the
@@ -77,10 +80,13 @@ class SenseVoiceAsrEngine(
     }
     private val recognizer: OfflineRecognizer by recognizerLazy
     private val vad: Vad by vadLazy
+    private val noiseFilterLazy = lazy { FfiNoiseFilter() }
+    private val noiseFilter: FfiNoiseFilter by noiseFilterLazy
 
     override fun transcribe(frames: Flow<FloatArray>): Flow<AsrEvent> = flow {
         val segmenter = FfiSegmenter()
         vad.reset()
+        noiseFilter.reset() // an earlier transcription may have been cancelled mid-stream
         var lastPartial = ""
         suspend fun FlowCollector<AsrEvent>.handle(event: FfiSegmentEvent) {
             when (event) {
@@ -101,13 +107,17 @@ class SenseVoiceAsrEngine(
                 }
             }
         }
+        suspend fun FlowCollector<AsrEvent>.push(audio: FfiProcessedAudio) {
+            vad.acceptWaveform(audio.forVad.toFloatArray())
+            while (!vad.empty()) vad.pop() // only the detection flag is used
+            segmenter.push(toPcm(audio.speech), vad.isSpeechDetected())?.let { handle(it) }
+        }
         try {
             // Run the source on its own context behind an unlimited buffer so capture never waits for decoding.
             frames.flowOn(Dispatchers.Default).buffer(Channel.UNLIMITED).collect { frame ->
-                vad.acceptWaveform(frame)
-                while (!vad.empty()) vad.pop() // only the detection flag is used
-                segmenter.push(toPcm(frame), vad.isSpeechDetected())?.let { handle(it) }
+                push(noiseFilter.process(frame.asList()))
             }
+            push(noiseFilter.flush())
             segmenter.flush()?.let { handle(it) }
         } finally {
             segmenter.close()
@@ -132,6 +142,7 @@ class SenseVoiceAsrEngine(
         dispatcher.executor.execute {
             if (recognizerLazy.isInitialized()) recognizer.release()
             if (vadLazy.isInitialized()) vad.release()
+            if (noiseFilterLazy.isInitialized()) noiseFilter.close()
             isReleased = true
         }
         (dispatcher.executor as java.util.concurrent.ExecutorService).shutdown()
@@ -143,9 +154,9 @@ class SenseVoiceAsrEngine(
         const val TOKENS = "asr-sv/tokens.txt"
         private const val SAMPLE_RATE = 16000
 
-        private fun toPcm(frame: FloatArray): ByteArray {
-            val bytes = ByteBuffer.allocate(frame.size * 4).order(ByteOrder.LITTLE_ENDIAN)
-            bytes.asFloatBuffer().put(frame)
+        private fun toPcm(samples: List<Float>): ByteArray {
+            val bytes = ByteBuffer.allocate(samples.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+            samples.forEach(bytes::putFloat)
             return bytes.array()
         }
     }
