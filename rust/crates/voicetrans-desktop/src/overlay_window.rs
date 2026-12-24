@@ -478,24 +478,6 @@ impl VoiceTransApp {
         self.show_float_sub();
     }
 
-    fn move_to_monitor(&self, monitor_index: usize) {
-        self.show_float_sub();
-        self.edit(|st| {
-            st.monitors = platform::enumerate_monitors();
-            let Some(target) = st.monitors.get(monitor_index).cloned() else {
-                return;
-            };
-            let (w, h) = FLOAT_SUB_SIZE;
-            let area = &target.work_area;
-            let x = area.left + (area.width() - w) / 2;
-            let y = area.bottom - h - 48;
-            st.pending_position = Some((x, y));
-            st.hwnd_initialized = false; // set it up again on its new screen
-            st.config.overlay_position = MonitorBounds::save_position(x, y, w, h, &st.monitors);
-            st.config.save();
-        });
-    }
-
     /// Back to the default place, on the primary monitor.
     fn reset_float_position(&self) {
         self.show_float_sub();
@@ -532,6 +514,7 @@ impl VoiceTransApp {
             if !st.float_visible {
                 st.float_visible = true;
                 st.hwnd_initialized = false;
+                st.monitors = platform::enumerate_monitors(); // its monitor may have come or gone since
                 st.pending_position = Some(MonitorBounds::resolve_position(
                     st.config.overlay_position.as_ref(),
                     &st.monitors,
@@ -970,8 +953,6 @@ impl VoiceTransApp {
             ui.add_space(10.0);
             self.render_storage_card(ui);
             ui.add_space(10.0);
-            self.render_monitor_card(ui, snapshot);
-            ui.add_space(10.0);
             ui_theme::card(ui, Some("Ứng dụng"), |ui| {
                 let mut on = snapshot.config.minimize_to_tray_on_close;
                 let title = "Thu gọn xuống khay khi đóng cửa sổ chính";
@@ -1119,27 +1100,6 @@ impl VoiceTransApp {
         if let Some(scope) = clear {
             self.clear_cache(scope);
         }
-    }
-
-    fn render_monitor_card(&self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
-        ui_theme::card(ui, Some("Màn hình"), |ui| {
-            for (idx, mon) in snapshot.monitors.iter().enumerate() {
-                let size = format!("{} × {}", mon.work_area.width(), mon.work_area.height());
-                ui.push_id(idx, |ui| {
-                    ui_theme::row(ui, &mon.name, Some(&size), |ui| {
-                        if ui_theme::button(ui, "Đưa Float Sub đến đây", ButtonKind::Secondary).clicked() {
-                            self.move_to_monitor(idx);
-                        }
-                    });
-                });
-                ui_theme::separator(ui);
-            }
-            ui_theme::row(ui, "Vừa cắm thêm màn hình?", None, |ui| {
-                if ui_theme::button(ui, "Quét lại", ButtonKind::Secondary).clicked() {
-                    self.edit(|st| st.monitors = platform::enumerate_monitors());
-                }
-            });
-        });
     }
 
     fn render_transcript(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
@@ -1567,13 +1527,7 @@ fn hold_to_move(
             }
             Some((p, since)) if st.saved_pos != Some(p) && now - since > 0.5 => {
                 if let Ok(mut s) = shared.lock() {
-                    s.config.overlay_position = MonitorBounds::save_position(
-                        r.min.x.round() as i32,
-                        r.min.y.round() as i32,
-                        r.width().round() as i32,
-                        r.height().round() as i32,
-                        &s.monitors,
-                    );
+                    remember_float_position(&mut s, r, platform::enumerate_monitors());
                     s.config.save();
                 }
                 st.saved_pos = Some(p);
@@ -1585,6 +1539,20 @@ fn hold_to_move(
         }
     }
     armed
+}
+
+/// Records where the float sub was left. `monitors` is a fresh list: against an old one, a monitor plugged in since
+/// would be unknown, and the position would be saved as one on the primary monitor.
+#[cfg(not(target_os = "windows"))]
+fn remember_float_position(st: &mut SharedOverlayState, rect: egui::Rect, monitors: Vec<MonitorInfo>) {
+    st.monitors = monitors;
+    st.config.overlay_position = MonitorBounds::save_position(
+        rect.min.x.round() as i32,
+        rect.min.y.round() as i32,
+        rect.width().round() as i32,
+        rect.height().round() as i32,
+        &st.monitors,
+    );
 }
 
 /// Text shown where a sentence's translation will appear: the model is loading, or the sentence is queued.
@@ -2057,21 +2025,18 @@ mod main_window_tests {
                     let mut st = app.shared.lock().unwrap();
                     st.config.is_locked = locked;
                     st.is_capturing = capturing;
-                    st.monitors = vec![MonitorInfo {
-                        id: "1".into(),
-                        name: "Màn hình 1 (Chính)".into(),
-                        work_area: voicetrans_core::overlay::MonitorRect { left: 0, top: 0, right: 1920, bottom: 1080 },
-                        dpi: 96,
-                        is_primary: true,
-                    }];
                 }
                 let (main, settings) = Windows::new(main_size, settings_size).settle(&mut app);
                 main.assert_fits();
                 let settings = settings.expect("settings window");
                 settings.assert_fits();
                 if settings_size == every_row {
-                    for row in ["Nội dung", "Đặt lại vị trí", "Kiểm tra lại", CLEAR_ALL, "Quét lại", "Ứng dụng"] {
+                    for row in ["Nội dung", "Đặt lại vị trí", "Kiểm tra lại", CLEAR_ALL, "Ứng dụng"] {
                         assert!(settings.find(row).is_some(), "{row} is missing");
+                    }
+                    // The float sub changes monitor by being dragged there, not from Settings.
+                    for row in ["Màn hình", "Đưa Float Sub đến đây", "Quét lại"] {
+                        assert!(settings.find(row).is_none(), "{row} is back");
                     }
                 }
                 let bottom = main.texts.iter().map(|(_, r)| r.bottom()).fold(0.0, f32::max);
@@ -2115,6 +2080,33 @@ mod main_window_tests {
         let st = app.shared.lock().unwrap();
         assert!(st.float_visible && !st.hwnd_initialized && st.pending_position.is_some());
         assert_eq!(st.config.overlay_position, None);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn float_sub_dragged_to_a_monitor_plugged_in_later_stays_there() {
+        let monitor = |id: &str, left, top, is_primary| MonitorInfo {
+            id: id.into(),
+            name: id.into(),
+            work_area: voicetrans_core::overlay::MonitorRect { left, top, right: left + 1920, bottom: top + 1080 },
+            dpi: 96,
+            is_primary,
+        };
+        let primary = monitor("1", 0, 0, true);
+        // Right of, left of and above the primary: coordinates go negative there.
+        for (left, top) in [(1920, 0), (-1920, 0), (0, -1080)] {
+            let mut st = super::tests::state();
+            st.monitors = vec![primary.clone()]; // as listed at launch
+            let corner = egui::pos2(left as f32 + 300.0, top as f32 + 700.0);
+            let size = egui::vec2(FLOAT_SUB_SIZE.0 as f32, FLOAT_SUB_SIZE.1 as f32);
+            let now = vec![primary.clone(), monitor("2", left, top, false)];
+            remember_float_position(&mut st, egui::Rect::from_min_size(corner, size), now);
+
+            let saved = st.config.overlay_position.as_ref();
+            assert_eq!(saved.map(|p| p.monitor_id.as_str()), Some("2"));
+            let (x, y) = MonitorBounds::resolve_position(saved, &st.monitors, FLOAT_SUB_SIZE.0, FLOAT_SUB_SIZE.1);
+            assert!((x - left - 300).abs() <= 1 && (y - top - 700).abs() <= 1, "restored at {x}, {y}");
+        }
     }
 
     const CLEAR_TEMP: &str = "Dọn dẹp cache tạm";
