@@ -98,7 +98,7 @@ fn read_meta(dir: &Path) -> Result<NmtMeta, CoreError> {
     NmtMeta::parse(&read_text(dir, "meta.json")?)
 }
 
-/// Marian / OPUS-MT family (Chinese: HachimiMT zh-vi, `nmt/hachimi-zh-vi`).
+/// Marian / OPUS-MT family (Chinese: HachimiMT zh-vi, `nmt/hachimi-zh-vi`; Japanese: `nmt/opus-mt-ja-en`).
 pub fn load_marian(env: &Arc<Environment>, dir: &Path) -> Result<TextEngineImpl, CoreError> {
     let meta = read_meta(dir)?;
     let tokenizer = MarianTokenizer::new(

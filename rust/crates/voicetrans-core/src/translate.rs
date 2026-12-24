@@ -5,6 +5,7 @@ use thiserror::Error;
 pub enum SourceLang {
     En,
     Zh,
+    Ja,
 }
 
 impl SourceLang {
@@ -12,6 +13,7 @@ impl SourceLang {
         match self {
             SourceLang::En => "EN",
             SourceLang::Zh => "ZH",
+            SourceLang::Ja => "JA",
         }
     }
 }
@@ -24,6 +26,7 @@ pub enum SourceMode {
     En,
     #[default]
     Zh,
+    Ja,
 }
 
 impl SourceMode {
@@ -33,6 +36,7 @@ impl SourceMode {
             SourceMode::Auto => None,
             SourceMode::En => Some(SourceLang::En),
             SourceMode::Zh => Some(SourceLang::Zh),
+            SourceMode::Ja => Some(SourceLang::Ja),
         }
     }
 }
@@ -41,7 +45,8 @@ pub trait LanguageDetector: Send + Sync {
     fn detect(&self, text: &str) -> SourceLang;
 }
 
-/// Heuristic detector: >= 30% CJK Unified Ideographs (`\u{4E00}..=\u{9FFF}`) -> `Zh`, else `En`.
+/// Heuristic detector: any Hiragana (`\u{3040}..=\u{309F}`) or Katakana (`\u{30A0}..=\u{30FF}`) -> `Ja`, else >= 30%
+/// CJK Unified Ideographs (`\u{4E00}..=\u{9FFF}`) -> `Zh`, else `En`. Japanese written only in Kanji reads as `Zh`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CjkRatioLanguageDetector;
 
@@ -50,6 +55,9 @@ impl LanguageDetector for CjkRatioLanguageDetector {
         let mut non_ws = 0usize;
         let mut cjk = 0usize;
         for ch in text.chars() {
+            if ('\u{3040}'..='\u{30FF}').contains(&ch) {
+                return SourceLang::Ja;
+            }
             if !ch.is_whitespace() {
                 non_ws += 1;
                 if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
@@ -102,5 +110,28 @@ mod tests {
         assert_eq!(det.detect("你好世界"), SourceLang::Zh);
         assert_eq!(det.detect("你好ab"), SourceLang::Zh); // 2/4 = 50%
         assert_eq!(det.detect("你abcdef"), SourceLang::En); // 1/7 = 14%
+    }
+
+    #[test]
+    fn detects_japanese_by_any_kana() {
+        let det = CjkRatioLanguageDetector;
+        assert_eq!(det.detect("おはようございます"), SourceLang::Ja); // Hiragana
+        assert_eq!(det.detect("コンピューター"), SourceLang::Ja); // Katakana
+        assert_eq!(det.detect("今日は天気がいいですね。"), SourceLang::Ja); // Kanji + Kana
+        assert_eq!(det.detect("東京都知事選挙の結果"), SourceLang::Ja); // one Kana among Kanji
+        assert_eq!(det.detect("OK, let's go to the カフェ"), SourceLang::Ja);
+        // The edges of both blocks.
+        for ch in ['\u{3040}', '\u{309F}', '\u{30A0}', '\u{30FF}'] {
+            assert_eq!(det.detect(&ch.to_string()), SourceLang::Ja, "{ch:?}");
+        }
+        // Without Kana the CJK ratio decides, so Kanji-only text reads as Chinese.
+        assert_eq!(det.detect("東京"), SourceLang::Zh);
+        assert_eq!(det.detect("你好。"), SourceLang::Zh);
+    }
+
+    #[test]
+    fn japanese_code_and_fixed_mode() {
+        assert_eq!(SourceLang::Ja.code(), "JA");
+        assert_eq!(SourceMode::Ja.fixed(), Some(SourceLang::Ja));
     }
 }

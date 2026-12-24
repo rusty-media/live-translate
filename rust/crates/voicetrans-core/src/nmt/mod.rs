@@ -14,5 +14,5 @@ pub use seq2seq::Seq2SeqEngine;
 pub use spm::SentencePieceModel;
 pub use tokenizer::SubwordTokenizer;
 pub use translator::{
-    onnx_loader, EN_MODEL_DIR, ZH_MODEL_DIR, EngineLoader, LangEngineState, NmtTranslator, StateListener, DEFAULT_IDLE_UNLOAD,
+    onnx_loader, EN_MODEL_DIR, JA_MODEL_DIR, ZH_MODEL_DIR, EngineLoader, LangEngineState, NmtTranslator, StateListener, DEFAULT_IDLE_UNLOAD,
 };

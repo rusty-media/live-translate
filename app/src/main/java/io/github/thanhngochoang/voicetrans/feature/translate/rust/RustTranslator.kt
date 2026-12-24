@@ -64,7 +64,9 @@ class RustTranslator(
     }.onFailure { if (it is CancellationException) throw it }
 
     override fun preload(lang: SourceLang) {
-        if (closed || _engineStates.value[lang] == LangEngineState.Ready) return
+        // Japanese also needs the English engine; Rust checks each engine itself.
+        val needed = if (lang == SourceLang.JA) listOf(SourceLang.JA, SourceLang.EN) else listOf(lang)
+        if (closed || needed.all { _engineStates.value[it] == LangEngineState.Ready }) return
         scope.launch {
             try {
                 awaitModels()

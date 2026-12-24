@@ -87,11 +87,13 @@ class FfiNativeTranslator(
         internal fun SourceLang.toFfi(): FfiSourceLang = when (this) {
             SourceLang.EN -> FfiSourceLang.EN
             SourceLang.ZH -> FfiSourceLang.ZH
+            SourceLang.JA -> FfiSourceLang.JA
         }
 
         internal fun FfiSourceLang.toApi(): SourceLang = when (this) {
             FfiSourceLang.EN -> SourceLang.EN
             FfiSourceLang.ZH -> SourceLang.ZH
+            FfiSourceLang.JA -> SourceLang.JA
         }
 
         internal fun TranslateMode.toFfi(): FfiTranslateMode = when (this) {

@@ -1,9 +1,15 @@
 //! Lazy per-language translator (port of `NmtTranslator.kt`).
 //!
-//! One engine per source language (envit5 for English, HachimiMT for Chinese), each created on first use and
-//! released after `idle_unload` without use, on [`NmtTranslator::retain_only`] for the other language, on
-//! [`NmtTranslator::trim_memory`] or on [`NmtTranslator::close`]. Nothing loads at creation: both engines
-//! together take ~1.75 GB, more than a phone keeps alive.
+//! One engine per source language (envit5 for English, HachimiMT for Chinese, OPUS-MT ja-en for Japanese), each
+//! created on first use and released after `idle_unload` without use, on [`NmtTranslator::retain_only`] for a
+//! language that does not need it, on [`NmtTranslator::trim_memory`] or on [`NmtTranslator::close`]. Nothing loads
+//! at creation: the engines together take more memory than a phone keeps alive.
+//!
+//! # Japanese
+//!
+//! There is no direct ja-vi model: Japanese is translated to English by its own engine, then to Vietnamese by the
+//! English one. The `Ja` slot and [`NmtTranslator::state`]`(Ja)` therefore stand for the ja-en engine only, and
+//! `translate`, `preload` and `retain_only` for `Ja` cover both engines ([`engines_for`]).
 //!
 //! # Locking
 //!
@@ -14,7 +20,7 @@
 //! * `states` and `timer.state`: leaf mutexes, held for a few instructions, never while taking another lock.
 //!
 //! Lock order: `slots[lang]` → `translate_lock`, and `slots[lang]` → a leaf. Never the reverse, and never two
-//! slot locks at once (`close` and `retain_only` take them one after the other). The timer thread holds
+//! slot locks at once (`close`, `retain_only` and the two Japanese steps take them one after the other). The timer thread holds
 //! `timer.state` only while choosing the next deadline and releases it before taking a slot lock.
 //! [`NmtTranslator::trim_memory`] only `try_lock`s the slots, so it never blocks. The listener is called with
 //! the changed language's slot lock held, but never the translate lock or a leaf lock.
@@ -55,12 +61,23 @@ pub type EngineLoader =
 /// for something that does). [`NmtTranslator::state`], `preload`, `retain_only` and `trim_memory` are fine.
 pub type StateListener = Arc<dyn Fn(SourceLang, LangEngineState) + Send + Sync>;
 
-const LANGS: [SourceLang; 2] = [SourceLang::En, SourceLang::Zh];
+const LANG_COUNT: usize = 3;
+const LANGS: [SourceLang; LANG_COUNT] = [SourceLang::En, SourceLang::Zh, SourceLang::Ja];
 
 fn idx(lang: SourceLang) -> usize {
     match lang {
         SourceLang::En => 0,
         SourceLang::Zh => 1,
+        SourceLang::Ja => 2,
+    }
+}
+
+/// The engines a sentence in `lang` goes through, in order. Each is named by the language it reads.
+fn engines_for(lang: SourceLang) -> &'static [SourceLang] {
+    match lang {
+        SourceLang::En => &[SourceLang::En],
+        SourceLang::Zh => &[SourceLang::Zh],
+        SourceLang::Ja => &[SourceLang::Ja, SourceLang::En],
     }
 }
 
@@ -89,7 +106,7 @@ struct Deadline {
 }
 
 struct TimerState {
-    deadlines: [Option<Deadline>; 2],
+    deadlines: [Option<Deadline>; LANG_COUNT],
     shutdown: bool,
 }
 
@@ -103,9 +120,9 @@ pub struct NmtTranslator {
     loader: EngineLoader,
     idle_unload: Duration,
     listener: Option<StateListener>,
-    slots: [Mutex<Slot>; 2],
+    slots: [Mutex<Slot>; LANG_COUNT],
     translate_lock: Mutex<()>,
-    states: Mutex<[LangEngineState; 2]>,
+    states: Mutex<[LangEngineState; LANG_COUNT]>,
     closed: AtomicBool,
     timer: Arc<Timer>,
     timer_thread: Mutex<Option<JoinHandle<()>>>,
@@ -120,7 +137,7 @@ impl NmtTranslator {
     ) -> Arc<Self> {
         let timer = Arc::new(Timer {
             state: Mutex::new(TimerState {
-                deadlines: [None, None],
+                deadlines: [None; LANG_COUNT],
                 shutdown: false,
             }),
             wake: Condvar::new(),
@@ -152,8 +169,27 @@ impl NmtTranslator {
         translator
     }
 
-    /// Translates `text`, loading `from`'s engine first if needed. Blocks; translations are sequential.
+    /// Translates `text` to Vietnamese, loading the engines `from` needs first. Blocks; translations are sequential.
     pub fn translate(
+        &self,
+        text: &str,
+        from: SourceLang,
+        mode: TranslateMode,
+    ) -> Result<String, CoreError> {
+        let (&first, rest) = engines_for(from).split_first().expect("every language has an engine");
+        let mut out = self.run_engine(text, first, mode)?;
+        for &next in rest {
+            // Nothing to pass on: don't load the next engine for it.
+            if out.trim().is_empty() {
+                return Ok(String::new());
+            }
+            out = self.run_engine(&out, next, mode)?;
+        }
+        Ok(out)
+    }
+
+    /// One engine's step of [`NmtTranslator::translate`]. Holds only `from`'s slot lock.
+    fn run_engine(
         &self,
         text: &str,
         from: SourceLang,
@@ -185,27 +221,34 @@ impl NmtTranslator {
         }
     }
 
-    /// Loads `lang`'s engine in the background (and re-arms its idle unload). Returns at once.
+    /// Loads the engines `lang` needs in the background (and re-arms their idle unload). Returns at once.
     pub fn preload(&self, lang: SourceLang) {
-        if self.closed.load(Ordering::SeqCst) || self.state(lang) == LangEngineState::Ready {
+        let engines = engines_for(lang);
+        if self.closed.load(Ordering::SeqCst)
+            || engines.iter().all(|&l| self.state(l) == LangEngineState::Ready)
+        {
             return;
         }
         self.spawn(move |me| {
-            let mut slot = me.lock_slot(lang);
-            if me.closed.load(Ordering::SeqCst) {
-                return;
-            }
-            // A failure is already published as Failed; the next sentence retries.
-            if me.ensure_loaded(lang, &mut slot).is_ok() {
-                me.arm_idle(lang, &mut slot);
+            for &engine in engines {
+                let mut slot = me.lock_slot(engine);
+                if me.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                // A failure is already published as Failed; the next sentence retries.
+                if me.ensure_loaded(engine, &mut slot).is_err() {
+                    return;
+                }
+                me.arm_idle(engine, &mut slot);
             }
         });
     }
 
-    /// Releases every language's engine except `lang`'s, in the background. Returns at once.
+    /// Releases every engine `lang` does not need, in the background. Returns at once.
     pub fn retain_only(&self, lang: SourceLang) {
+        let keep = engines_for(lang);
         self.spawn(move |me| {
-            for other in LANGS.into_iter().filter(|&l| l != lang) {
+            for other in LANGS.into_iter().filter(|l| !keep.contains(l)) {
                 let mut slot = me.lock_slot(other);
                 me.unload_locked(other, &mut slot);
             }
@@ -228,7 +271,7 @@ impl NmtTranslator {
         lock(&self.states)[idx(lang)].clone()
     }
 
-    /// Waits for a running translation, releases both engines and stops the idle thread. Later
+    /// Waits for a running translation, releases every engine and stops the idle thread. Later
     /// `translate` calls return [`CoreError::Closed`]; `preload` does nothing. Idempotent.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
@@ -390,13 +433,18 @@ fn run_timer(timer: &Timer, me: &Weak<NmtTranslator>) {
 pub const EN_MODEL_DIR: &str = "nmt/envit5";
 /// Chinese → Vietnamese model folder (HachimiMT zh-vi, Marian, int8), relative to the models folder.
 pub const ZH_MODEL_DIR: &str = "nmt/hachimi-zh-vi";
+/// Japanese → English model folder (Helsinki-NLP opus-mt-ja-en, Marian, int8), relative to the models folder. Its
+/// output goes through [`EN_MODEL_DIR`].
+pub const JA_MODEL_DIR: &str = "nmt/opus-mt-ja-en";
 
-/// The production loader: English → [`EN_MODEL_DIR`], Chinese → [`ZH_MODEL_DIR`], both under `models_dir`.
+/// The production loader: English → [`EN_MODEL_DIR`], Chinese → [`ZH_MODEL_DIR`], Japanese → [`JA_MODEL_DIR`], all
+/// under `models_dir`.
 pub fn onnx_loader(env: Arc<Environment>, models_dir: PathBuf) -> EngineLoader {
     Arc::new(move |lang| -> Result<Box<dyn TextEngine>, CoreError> {
         Ok(match lang {
             SourceLang::En => Box::new(load_engine(&env, &models_dir.join(EN_MODEL_DIR))?),
             SourceLang::Zh => Box::new(load_engine(&env, &models_dir.join(ZH_MODEL_DIR))?),
+            SourceLang::Ja => Box::new(load_engine(&env, &models_dir.join(JA_MODEL_DIR))?),
         })
     })
 }

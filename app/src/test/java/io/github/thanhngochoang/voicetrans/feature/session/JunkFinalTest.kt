@@ -6,6 +6,8 @@ import org.junit.Test
 
 class JunkFinalTest {
     @Test fun singleCjkCharacter_isJunk() = assertTrue(isJunkFinal("哥", 0, 2000))
+    @Test fun singleKana_isJunk() = assertTrue(isJunkFinal("え", 0, 2000))
+    @Test fun twoKana_areNotJunk() = assertFalse(isJunkFinal("はい", 0, 1000))
     @Test fun twoCjkCharacters_areNotJunk() = assertFalse(isJunkFinal("你好", 0, 1000))
     @Test fun singleShortEnglishToken_isJunk() {
         assertTrue(isJunkFinal("A", 0, 2000))

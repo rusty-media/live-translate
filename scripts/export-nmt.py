@@ -21,12 +21,14 @@ fi
 exec "$PY" "$0" "$@"
 """
 """
-Builds the two translation models the apps download, into build/models/nmt/ (chosen 2026-12-24 by
+Builds the three translation models the apps download, into build/models/nmt/ (chosen 2026-12-24 by
 build/bench, see docs/superpowers/specs/2026-12-24-unified-models.md):
 - envit5 (English): VietAI/envit5-translation (T5 base, 275M, OpenRAIL) -> ONNX -> int8 ~316 MB. Input `en: <text>`,
   output `vi: <text>`. FLORES-200 devtest[:200] chrF++ 60.9 fp32 (NLLB-600M: 57.4) and clearly better on spoken lines.
 - hachimi-zh-vi (Chinese): ngocdang83/HachimiMT-60-zh-vi (Marian, 57M, 8+2 layers, CC-BY-4.0) -> ONNX -> int8 ~82 MB.
   FLORES chrF++ 40.3 (OPUS-MT zh-vi: 29.8), much better on drama dialogue, about 3x faster.
+- opus-mt-ja-en (Japanese): Helsinki-NLP/opus-mt-ja-en (Marian, 6+6 layers, Apache-2.0) -> ONNX -> int8. It outputs
+  English, which envit5 then translates (there is no direct ja-vi model); the apps chain the two the same way.
 Then writes meta.json files, the tokenizer/translation goldens and runs a quality check on FLORES devtest.
 scripts/build-models.sh then rewrites the ONNX files with the apps' ONNX Runtime graph optimizations (ort_preopt).
 Usage: scripts/export-nmt.py [--goldens-only]   (needs network for Hugging Face and FLORES on the first run)
@@ -51,11 +53,13 @@ ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = ROOT / "build" / "models"
 EN_DIR = ASSETS_DIR / "nmt" / "envit5"
 ZH_DIR = ASSETS_DIR / "nmt" / "hachimi-zh-vi"
+JA_DIR = ASSETS_DIR / "nmt" / "opus-mt-ja-en"
 WORK = ROOT / "build" / "nmt-work"
 TEST_RES_DIR = ROOT / "app" / "src" / "test" / "resources" / "nmt"
 ANDR_ASSETS_DIR = ROOT / "app" / "src" / "androidTest" / "assets" / "nmt"
 EN_HF = "VietAI/envit5-translation"
 ZH_HF = "ngocdang83/HachimiMT-60-zh-vi"
+JA_HF = "Helsinki-NLP/opus-mt-ja-en"
 EN_PREFIX = "en: "
 
 # Suite lines from spike
@@ -85,6 +89,19 @@ SUITE_ZH = [
     ("zh10", "师父，弟子知错了。"),
 ]
 
+SUITE_JA = [
+    ("ja01", "今日は天気がいいですね。"),
+    ("ja02", "もうご飯を食べましたか？"),
+    ("ja03", "このプロジェクトは予定よりかなり遅れています。"),
+    ("ja04", "どうすればいいのか本当に分からない。"),
+    ("ja05", "急いで決めないで、もう少し考えた方がいいと思います。"),
+    ("ja06", "お前が裏で何をしているか、知らないとでも思っているのか。"),
+    ("ja07", "ここのラーメンは本当に美味しいから、今度一緒に来よう。"),
+    ("ja08", "先生、すみませんでした。"),
+    ("ja09", "ちょっと待って、まだ準備ができていないの。"),
+    ("ja10", "コンピューターの電源を入れてください。"),
+]
+
 EDGE_EN = [
     "",
     "   ",
@@ -107,6 +124,17 @@ EDGE_ZH = [
     "（括号）",
     "一、二、三",
     "😀哈哈",
+]
+
+EDGE_JA = [
+    "明日meetingがあります",
+    "１２３",
+    "２０２６年１２月２４日",
+    "ｶﾀｶﾅ",
+    "えっ！？",
+    "「引用」",
+    "コーヒー・紅茶",
+    "😀はは",
 ]
 
 REVIEW_FOCUS_LINES = [
@@ -202,6 +230,17 @@ def export_zh():
                         "badWords": [[0]], "forcedEosAtMax": True, "numLayers": 2, "numHeads": 8, "headDim": 64})
 
 
+def export_ja():
+    print("\n=== OPUS-MT (JA->EN): export + int8 ===")
+    # Size limit is an estimate (~76M parameters, embeddings stored in both files); not exported yet as of 2026-12-24.
+    export_model(JA_HF, JA_DIR, ("source.spm", "target.spm", "vocab.json", "config.json", "generation_config.json",
+                                 "tokenizer_config.json"), 170 * 1000 * 1000)
+    # Marian with pad 60715 = decoder start (banned from the output), eos 0 (forced at the length limit), unk 1.
+    # 6 decoder layers, 8 heads of 64.
+    write_meta(JA_DIR, {"model": "opus-mt-ja-en", "eos": 0, "pad": 60715, "unk": 1, "decoderStart": 60715,
+                        "badWords": [[60715]], "forcedEosAtMax": True, "numLayers": 6, "numHeads": 8, "headDim": 64})
+
+
 def flores_lines(split: str, lang: str):
     cache = WORK / f"flores.{split}.{lang}"
     if not cache.exists():
@@ -211,21 +250,22 @@ def flores_lines(split: str, lang: str):
         with urllib.request.urlopen(req) as resp, tarfile.open(fileobj=io.BytesIO(resp.read()), mode="r:gz") as tar:
             for m in tar.getmembers():
                 for sp_ in ("dev", "devtest"):
-                    for lg in ("eng_Latn", "zho_Hans", "vie_Latn"):
+                    for lg in ("eng_Latn", "zho_Hans", "jpn_Jpan", "vie_Latn"):
                         if m.name.endswith(f"{sp_}/{lg}.{sp_}"):
                             (WORK / f"flores.{sp_}.{lg}").write_bytes(tar.extractfile(m).read())
     return [l.rstrip("\n") for l in cache.read_text(encoding="utf-8").splitlines()]
 
 
 class Models:
-    """Both int8 models through optimum, with the Hugging Face tokenizers (the Rust core's twins)."""
+    """The int8 models through optimum, with the Hugging Face tokenizers (the Rust core's twins)."""
 
     def __init__(self):
         from transformers import AutoTokenizer
         from optimum.onnxruntime import ORTModelForSeq2SeqLM
-        self.tok = {"EN": AutoTokenizer.from_pretrained(str(EN_DIR)), "ZH": AutoTokenizer.from_pretrained(str(ZH_DIR))}
+        dirs = {"EN": EN_DIR, "ZH": ZH_DIR, "JA": JA_DIR}
+        self.tok = {d: AutoTokenizer.from_pretrained(str(p)) for d, p in dirs.items()}
         self.model = {d: ORTModelForSeq2SeqLM.from_pretrained(str(p), use_cache=True, use_merged=True)
-                      for d, p in (("EN", EN_DIR), ("ZH", ZH_DIR))}
+                      for d, p in dirs.items()}
 
     def encode(self, lang, text):
         return self.tok[lang]((EN_PREFIX if lang == "EN" else "") + text.strip())["input_ids"]
@@ -235,6 +275,16 @@ class Models:
         return text[3:].strip() if lang == "EN" and text.startswith("vi:") else text
 
     def translate(self, lang, text, beams=4, max_new_tokens=128):
+        """To Vietnamese, like the apps: Japanese goes through English."""
+        if lang == "JA":
+            text = self.generate("JA", text, beams, max_new_tokens)[0]
+            if not text:
+                return "", []
+            lang = "EN"
+        return self.generate(lang, text, beams, max_new_tokens)
+
+    def generate(self, lang, text, beams=4, max_new_tokens=128):
+        """One model's own output (English for JA) and its ids."""
         import torch
         x = torch.tensor([self.encode(lang, text)])
         y = self.model[lang].generate(input_ids=x, attention_mask=torch.ones_like(x), num_beams=beams,
@@ -242,18 +292,21 @@ class Models:
         return self.decode(lang, y), y
 
 
-def generate_goldens(flores_eng, flores_zh):
+def generate_goldens(flores_eng, flores_zh, flores_ja):
     print("\n=== Generating Goldens ===")
     TEST_RES_DIR.mkdir(parents=True, exist_ok=True)
     ANDR_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
     m = Models()
-    cases = [(cid, "EN", t) for cid, t in SUITE_EN] + [(cid, "ZH", t) for cid, t in SUITE_ZH] + REVIEW_FOCUS_LINES
+    cases = [(cid, "EN", t) for cid, t in SUITE_EN] + [(cid, "ZH", t) for cid, t in SUITE_ZH] \
+        + [(cid, "JA", t) for cid, t in SUITE_JA] + REVIEW_FOCUS_LINES
     translations = []
     for cid, lang, text in cases:
         final_str, final_ids = m.translate(lang, text, 4, 128)
+        # The tokenizer goldens decode the language's own model output: English for Japanese.
+        step_str, step_ids = m.generate(lang, text, 4, 128) if lang == "JA" else (final_str, final_ids)
         draft_str, _ = m.translate(lang, text, 1, 64)
         translations.append({"id": cid, "lang": lang, "text": text, "final": final_str, "draft": draft_str,
-                             "_final_ids": final_ids})
+                             "_step": step_str, "_step_ids": step_ids})
         print(f"[{cid}] FINAL: {final_str} | DRAFT: {draft_str}")
 
     clean = [{k: v for k, v in t.items() if not k.startswith("_")} for t in translations]
@@ -261,10 +314,11 @@ def generate_goldens(flores_eng, flores_zh):
 
     # Blank input is answered before tokenizing (TextEngine), so it is not a tokenizer case.
     for lang, name, corpus in (("EN", "envit5", [t for _, t in SUITE_EN] + EDGE_EN + flores_eng),
-                               ("ZH", "hachimi-zh-vi", [t for _, t in SUITE_ZH] + EDGE_ZH + flores_zh)):
+                               ("ZH", "hachimi-zh-vi", [t for _, t in SUITE_ZH] + EDGE_ZH + flores_zh),
+                               ("JA", "opus-mt-ja-en", [t for _, t in SUITE_JA] + EDGE_JA + flores_ja)):
         gold = {
             "encode": [{"text": t, "ids": m.encode(lang, t)} for t in corpus if t.strip()],
-            "decode": [{"ids": t["_final_ids"], "text": t["final"]} for t in translations if t["lang"] == lang],
+            "decode": [{"ids": t["_step_ids"], "text": t["_step"]} for t in translations if t["lang"] == lang],
         }
         (TEST_RES_DIR / f"tokenizer-{name}.json").write_text(json.dumps(gold, indent=2, ensure_ascii=False), encoding="utf-8")
     for old in ("tokenizer-nllb-600m.json", "tokenizer-opus-zh-vi.json"):
@@ -279,10 +333,11 @@ def quality_check(n=200):
     ref = flores_lines("devtest", "vie_Latn")[:n]
     m = Models()
     scores = {}
-    for lang, flores in (("EN", "eng_Latn"), ("ZH", "zho_Hans")):
+    for lang, flores in (("EN", "eng_Latn"), ("ZH", "zho_Hans"), ("JA", "jpn_Jpan")):
         hyp = [m.translate(lang, t)[0] for t in flores_lines("devtest", flores)[:n]]
         scores[lang] = sacrebleu.corpus_chrf(hyp, [ref], word_order=2).score
-    print(f"chrF++ EN->VI (envit5): {scores['EN']:.2f}   ZH->VI (Hachimi): {scores['ZH']:.2f}")
+    print(f"chrF++ EN->VI (envit5): {scores['EN']:.2f}   ZH->VI (Hachimi): {scores['ZH']:.2f}   "
+          f"JA->EN->VI (OPUS + envit5, no floor set yet): {scores['JA']:.2f}")
     if scores["EN"] < EN_CHRF_FLOOR or scores["ZH"] < ZH_CHRF_FLOOR:
         raise ValueError(f"Quality below floor (envit5 >= {EN_CHRF_FLOOR}, Hachimi >= {ZH_CHRF_FLOOR})")
     print("Quality check PASSED")
@@ -293,7 +348,9 @@ def main():
     if "--goldens-only" not in sys.argv:
         export_zh()
         export_en()
-    generate_goldens(flores_lines("dev", "eng_Latn")[:300], flores_lines("dev", "zho_Hans")[:300])
+        export_ja()
+    generate_goldens(flores_lines("dev", "eng_Latn")[:300], flores_lines("dev", "zho_Hans")[:300],
+                     flores_lines("dev", "jpn_Jpan")[:300])
     quality_check()
     print("\n=== Model export and golden generation complete! ===")
 

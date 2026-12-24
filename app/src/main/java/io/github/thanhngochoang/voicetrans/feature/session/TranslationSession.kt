@@ -94,7 +94,7 @@ class TranslationSession @Inject constructor(
 
     /**
      * The source language whose translation model is loading right now, or null. The UI shows "loading the English /
-     * Chinese model" in place of "translating" for sentences of that language.
+     * Chinese / Japanese model" in place of "translating" for sentences of that language.
      */
     val loadingModel: Flow<SourceLang?> = translator.engineStates
         .map { states -> SourceLang.entries.firstOrNull { states[it] == LangEngineState.Loading } }

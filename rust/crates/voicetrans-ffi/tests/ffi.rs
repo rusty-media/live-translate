@@ -268,3 +268,19 @@ fn init_runtime_with_missing_library_is_runtime_error() {
     let err = voicetrans_ffi::init_runtime("/nonexistent/libonnxruntime.so".into()).unwrap_err();
     assert!(matches!(err, FfiError::Runtime { .. }), "{err:?}");
 }
+
+#[test]
+fn japanese_uses_both_engines_and_reports_each_state() {
+    let fakes = Fakes::new();
+    let (listener, rx) = channel_listener();
+    let translator = FfiTranslator::with_loader(fakes.loader(), LONG, listener).unwrap();
+    translator
+        .translate("こんにちは".into(), FfiSourceLang::Ja, FfiTranslateMode::Final)
+        .unwrap();
+    for lang in [FfiSourceLang::Ja, FfiSourceLang::En] {
+        assert_eq!(next(&rx), (lang, FfiLangState::Loading));
+        assert_eq!(next(&rx), (lang, FfiLangState::Ready));
+    }
+    translator.close();
+    assert_eq!(fakes.drops.load(Ordering::SeqCst), 2);
+}

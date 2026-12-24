@@ -60,6 +60,8 @@ class SettingsRepositoryTest {
         assertEquals(SourceMode.AUTO, repo.sourceMode.first())
         repo.setSourceMode(SourceMode.EN)
         assertEquals(SourceMode.EN, repo.sourceMode.first())
+        repo.setSourceMode(SourceMode.JA)
+        assertEquals(SourceMode.JA, repo.sourceMode.first())
         repo.setSourceMode(SourceMode.ZH)
         assertEquals(SourceMode.ZH, repo.sourceMode.first())
     }
