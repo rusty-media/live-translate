@@ -160,6 +160,31 @@ pub fn row(ui: &mut Ui, title: &str, hint: Option<&str>, control: impl FnOnce(&m
     });
 }
 
+/// A [`row`] whose second line is a small pill with `tag`, then `detail`.
+pub fn tagged_row(ui: &mut Ui, title: &str, tag: &str, detail: &str, control: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            control(ui);
+            ui.add_space(8.0);
+            let width = ui.available_width();
+            let title = ui.painter().layout(title.to_owned(), regular(13.0), TEXT_PRIMARY, width);
+            let tag = ui.painter().layout_no_wrap(tag.to_owned(), semibold(10.5), ACCENT_SOFT);
+            let detail = ui.painter().layout_no_wrap(detail.to_owned(), regular(11.5), TEXT_SECONDARY);
+            let (gap, pill) = (3.0, tag.size() + vec2(12.0, 2.0));
+            let line = pill.y.max(detail.size().y);
+            let height = title.size().y + gap + line;
+            let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            let middle = rect.top() + title.size().y + gap + line / 2.0;
+            ui.painter().galley(rect.min, title, TEXT_PRIMARY);
+            let pill = Rect::from_min_size(pos2(rect.left(), middle - pill.y / 2.0), pill);
+            ui.painter().rect(pill, pill.height() / 2.0, BG_TRACK, Stroke::new(1.0_f32, HAIRLINE));
+            ui.painter().galley(pill.center() - tag.size() / 2.0, tag, ACCENT_SOFT);
+            let at = pos2(pill.right() + 7.0, middle - detail.size().y / 2.0);
+            ui.painter().galley(at, detail, TEXT_SECONDARY);
+        });
+    });
+}
+
 fn focus_ring(ui: &Ui, resp: &Response, rect: Rect, rounding: f32) {
     if resp.has_focus() {
         ui.painter().rect_stroke(rect.expand(2.0), rounding + 2.0, Stroke::new(2.0_f32, ACCENT_SOFT));
@@ -421,6 +446,7 @@ mod tests {
         let mut pairs = vec![
             ("primary/hovered control", TEXT_PRIMARY, BG_CONTROL_HOVER),
             ("accent text/card", ACCENT_SOFT, BG_CARD),
+            ("tag/pill", ACCENT_SOFT, BG_TRACK),
             ("danger text/card", TEXT_DANGER, BG_CARD),
         ];
         for bg in [BG_CANVAS, BG_CARD, BG_TRACK] {

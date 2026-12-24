@@ -9,7 +9,7 @@ use voicetrans_core::session::UtteranceKind;
 use voicetrans_core::translate::{SourceLang, SourceMode};
 
 use crate::config::{AppConfig, BG_OPACITY_MAX, BG_OPACITY_MIN};
-use crate::model_manager::{self, CacheStats, EngineState};
+use crate::model_manager::{self, CacheStats, EngineState, ModelPackId, ModelPackStatus};
 use crate::pipeline::{self, PipelineEvent};
 use crate::platform;
 use crate::tray::{AppTray, TrayAction};
@@ -188,6 +188,12 @@ pub struct VoiceTransApp {
     cache_measured_downloading: bool,
     /// Outcome of the last cleanup: a message, or what could not be deleted.
     cache_notice: Option<Result<String, String>>,
+    /// The model list, measured together with `cache_stats`.
+    packs: Vec<ModelPackStatus>,
+    /// Outcome of the last single-model deletion.
+    pack_notice: Option<Result<String, String>>,
+    /// What the last download was for, so a retry covers a model that only the user asked for.
+    last_download: Vec<ModelPackId>,
     float_viewport_id: ViewportId,
 }
 
@@ -227,6 +233,7 @@ impl VoiceTransApp {
             FLOAT_SUB_SIZE.0,
             FLOAT_SUB_SIZE.1,
         );
+        let source_mode = config.source_mode;
         let shared = Arc::new(Mutex::new(SharedOverlayState {
             config,
             blocks: Vec::new(),
@@ -244,17 +251,12 @@ impl VoiceTransApp {
             hwnd_initialized: false,
         }));
         let models_dir = model_manager::resolve_models_dir();
-        let missing = model_manager::check_missing_components(&models_dir);
-        let initial_engine = if missing.is_empty() {
-            EngineState::Ready
-        } else {
-            EngineState::Missing(missing)
-        };
-        let engine_state = Arc::new(Mutex::new(initial_engine.clone()));
-
-        if matches!(initial_engine, EngineState::Missing(_)) {
-            model_manager::spawn_download_missing(
+        let last_download = model_manager::packs_to_download(&models_dir, source_mode);
+        let engine_state = Arc::new(Mutex::new(EngineState::Ready));
+        if !last_download.is_empty() {
+            model_manager::spawn_download_packs(
                 models_dir.clone(),
+                last_download.clone(),
                 engine_state.clone(),
                 wake_ui,
             );
@@ -279,6 +281,9 @@ impl VoiceTransApp {
             cache_stats: CacheStats::default(),
             cache_measured_downloading: false,
             cache_notice: None,
+            packs: Vec::new(),
+            pack_notice: None,
+            last_download,
             float_viewport_id: float_viewport_id(),
         }
     }
@@ -309,16 +314,34 @@ impl VoiceTransApp {
         }
     }
 
-    fn start_download(&self) {
-        model_manager::spawn_download_missing(self.models_dir.clone(), self.engine_state.clone(), wake_ui);
+    fn source_mode(&self) -> SourceMode {
+        self.shared.lock().map(|s| s.config.source_mode).unwrap_or_default()
     }
 
-    /// Looks at the disk again, unless a download is running.
+    /// Downloads what the source language needs, and after a failure also what that download was for.
+    fn start_download(&mut self) {
+        let mut packs = model_manager::packs_to_download(&self.models_dir, self.source_mode());
+        if self.engine_state.lock().is_ok_and(|g| matches!(*g, EngineState::Error(_))) {
+            for pack in &self.last_download {
+                if !packs.contains(pack) {
+                    packs.push(*pack);
+                }
+            }
+        }
+        self.last_download = packs.clone();
+        model_manager::spawn_download_packs(self.models_dir.clone(), packs, self.engine_state.clone(), wake_ui);
+    }
+
+    /// Looks at the disk again, unless a download is running. Only what the source language needs counts as missing.
     fn refresh_engine_state(&self) {
-        let missing = model_manager::check_missing_components(&self.models_dir);
+        let missing = model_manager::missing_packs(&self.models_dir, self.source_mode());
         if let Ok(mut g) = self.engine_state.lock() {
             if !matches!(*g, EngineState::Downloading { .. }) {
-                *g = if missing.is_empty() { EngineState::Ready } else { EngineState::Missing(missing) };
+                *g = if missing.is_empty() {
+                    EngineState::Ready
+                } else {
+                    EngineState::Missing(missing.iter().map(|p| p.name().to_owned()).collect())
+                };
             }
         }
     }
@@ -330,6 +353,53 @@ impl VoiceTransApp {
     fn measure_cache(&mut self) {
         self.cache_measured_downloading = self.is_downloading();
         self.cache_stats = model_manager::inspect_cache(&self.models_dir);
+        self.packs = model_manager::inspect_model_packs(&self.models_dir);
+    }
+
+    /// Measures the disk again when a download has started or ended. One that ended well may have been for a model
+    /// the source language does not need, so what is still missing is looked up too.
+    fn sync_download_state(&mut self) {
+        if self.is_downloading() == self.cache_measured_downloading {
+            return;
+        }
+        if self.engine_state.lock().is_ok_and(|g| *g == EngineState::Ready) {
+            self.refresh_engine_state();
+        }
+        self.measure_cache();
+    }
+
+    /// Whether model files may be deleted or replaced now.
+    fn models_in_use(&self) -> bool {
+        self.is_downloading() || self.is_capturing_flag.load(Ordering::SeqCst)
+    }
+
+    fn download_pack(&mut self, pack: ModelPackId) {
+        if self.is_downloading() {
+            return;
+        }
+        self.pack_notice = None;
+        self.last_download = vec![pack];
+        model_manager::spawn_download_pack(self.models_dir.clone(), pack, self.engine_state.clone(), wake_ui);
+    }
+
+    fn redownload_pack(&mut self, pack: ModelPackId) {
+        if self.models_in_use() {
+            return;
+        }
+        self.pack_notice = None;
+        self.last_download = vec![pack];
+        model_manager::force_redownload_pack(self.models_dir.clone(), pack, self.engine_state.clone(), wake_ui);
+    }
+
+    fn delete_pack(&mut self, pack: ModelPackId) {
+        if self.models_in_use() {
+            return;
+        }
+        let result = model_manager::delete_model_pack(&self.models_dir, pack);
+        self.pack_notice = Some(result.map(|freed| format!("Đã giải phóng {}.", format_mb(freed))));
+        self.refresh_engine_state();
+        self.measure_cache();
+        wake_ui();
     }
 
     /// Frees disk space, unless the files are in use. Clearing everything leaves the engine `Missing`, so the
@@ -343,10 +413,28 @@ impl VoiceTransApp {
             CacheScope::Temp => model_manager::clear_temp_cache(&self.models_dir),
             CacheScope::All => model_manager::clear_all_models_cache(&self.models_dir),
         };
+        self.pack_notice = None;
         self.cache_notice = Some(result.map(|freed| format!("Đã giải phóng {}.", format_mb(freed))));
         self.refresh_engine_state();
         self.measure_cache();
         wake_ui();
+    }
+
+    /// Whether a session can start. If not, says why, and downloads the models the source language needs.
+    fn ready_to_capture(&mut self) -> bool {
+        // First: a second download must not start over the running one.
+        let warning = if self.is_downloading() {
+            "Đang tải Engine & Model AI, vui lòng đợi hoàn tất trước khi thu âm."
+        } else if !model_manager::missing_packs(&self.models_dir, self.source_mode()).is_empty() {
+            self.start_download();
+            "Phát hiện thiếu Engine/Model AI — đang tự động tải lại..."
+        } else {
+            return true;
+        };
+        if let Ok(mut st) = self.shared.lock() {
+            st.capture_warning = Some(warning.into());
+        }
+        false
     }
 
     fn toggle_capture(&mut self) {
@@ -366,44 +454,14 @@ impl VoiceTransApp {
                 st.on_session_stopped();
             }
         } else {
-            let missing_now = model_manager::check_missing_components(&self.models_dir);
-            if !missing_now.is_empty() {
-                if let Ok(mut g) = self.engine_state.lock() {
-                    *g = EngineState::Missing(missing_now.clone());
-                }
-                model_manager::spawn_download_missing(
-                    self.models_dir.clone(),
-                    self.engine_state.clone(),
-                    wake_ui,
-                );
-                if let Ok(mut st) = self.shared.lock() {
-                    st.capture_warning = Some(
-                        "Phát hiện thiếu Engine/Model AI — đang tự động tải lại...".into(),
-                    );
-                }
-                return;
-            }
-            let ready = matches!(
-                self.engine_state.lock().map(|g| g.clone()),
-                Ok(EngineState::Ready)
-            );
-            if !ready {
-                if let Ok(mut st) = self.shared.lock() {
-                    st.capture_warning = Some(
-                        "Đang tải Engine & Model AI, vui lòng đợi hoàn tất trước khi thu âm.".into(),
-                    );
-                }
+            if !self.ready_to_capture() {
                 return;
             }
 
             let (tx, rx) = mpsc::channel(64);
             let (pipe_tx, pipe_rx) = mpsc::channel(128);
             let (ev_tx, ev_rx) = std::sync::mpsc::channel();
-            let source_mode = self
-                .shared
-                .lock()
-                .map(|s| s.config.source_mode)
-                .unwrap_or_default();
+            let source_mode = self.source_mode();
 
             self.is_capturing_flag.store(true, Ordering::SeqCst);
             self.audio_rx = Some(rx);
@@ -440,6 +498,9 @@ impl VoiceTransApp {
             }
             _ => false,
         };
+        if changed {
+            self.refresh_engine_state();
+        }
         if changed && self.is_capturing_flag.load(Ordering::SeqCst) {
             self.toggle_capture();
             self.toggle_capture();
@@ -559,6 +620,7 @@ impl VoiceTransApp {
             self.refresh_engine_state();
             self.measure_cache();
             self.cache_notice = None;
+            self.pack_notice = None;
             // Dark native title bar, whatever the system theme. Kept until the window exists.
             ctx.send_viewport_cmd_to(id, egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
         }
@@ -727,11 +789,22 @@ impl eframe::App for VoiceTransApp {
     }
 }
 
+/// The outcome of a cleanup, if there was one.
+fn render_notice(ui: &mut egui::Ui, notice: &Option<Result<String, String>>) {
+    let (text, color) = match notice {
+        Some(Ok(text)) => (text, TEXT_PRIMARY),
+        Some(Err(text)) => (text, TEXT_DANGER),
+        None => return,
+    };
+    ui.label(RichText::new(text).size(12.0).color(color));
+}
+
 /// Side margin of the main window's content.
 const WINDOW_MARGIN: f32 = 20.0;
 
 impl VoiceTransApp {
     fn draw_windows(&mut self, ctx: &egui::Context) {
+        self.sync_download_state();
         if self.main_visible {
             self.render_main_window(ctx);
         }
@@ -830,7 +903,7 @@ impl VoiceTransApp {
                 return;
             }
             EngineState::Missing(list) => {
-                (format!("Thiếu file Engine/Model: {}", list.join(", ")), "Tải model")
+                (format!("Thiếu mô hình: {}", list.join(", ")), "Tải model")
             }
             EngineState::Error(err) => (format!("Lỗi tải Engine: {err}"), "Thử lại"),
             _ => return,
@@ -951,6 +1024,8 @@ impl VoiceTransApp {
             ui.add_space(10.0);
             self.render_translation_card(ui, snapshot);
             ui.add_space(10.0);
+            self.render_models_card(ui);
+            ui.add_space(10.0);
             self.render_storage_card(ui);
             ui.add_space(10.0);
             ui_theme::card(ui, Some("Ứng dụng"), |ui| {
@@ -1016,6 +1091,7 @@ impl VoiceTransApp {
             ui_theme::separator(ui);
 
             let dir = &self.models_dir;
+            let missing = model_manager::missing_packs(dir, snapshot.config.source_mode);
             let components = [
                 ("Sherpa Engine", model_manager::resolve_sherpa_c_api_path(dir).exists()),
                 ("ONNX Runtime", model_manager::resolve_ort_lib_path(dir).exists()),
@@ -1024,11 +1100,11 @@ impl VoiceTransApp {
                     "SenseVoice",
                     dir.join(model_manager::ASR_MODEL).exists() && dir.join(model_manager::ASR_TOKENS).exists(),
                 ),
-                ("Model dịch", model_manager::missing_nmt_files(dir).is_empty()),
+                ("Model dịch", missing.iter().all(|p| *p == ModelPackId::SpeechCore)),
             ];
             ui_theme::row(ui, "Engine và model", None, |ui| {
                 if ui_theme::button(ui, "Kiểm tra lại", ButtonKind::Secondary).clicked() {
-                    if model_manager::check_missing_components(&self.models_dir).is_empty() {
+                    if missing.is_empty() {
                         self.refresh_engine_state();
                     } else {
                         self.start_download();
@@ -1043,11 +1119,62 @@ impl VoiceTransApp {
         });
     }
 
-    fn render_storage_card(&mut self, ui: &mut egui::Ui) {
-        let downloading = self.is_downloading();
-        if downloading != self.cache_measured_downloading {
+    /// Every model with its size, each downloaded and deleted on its own.
+    fn render_models_card(&mut self, ui: &mut egui::Ui) {
+        if self.packs.is_empty() {
             self.measure_cache();
         }
+        let downloading = self.is_downloading();
+        let capturing = self.is_capturing_flag.load(Ordering::SeqCst);
+        let mut action: Option<(fn(&mut Self, ModelPackId), ModelPackId)> = None;
+        ui_theme::card(ui, Some("Mô hình đã lượng tử hóa (int8)"), |ui| {
+            for (i, pack) in self.packs.iter().enumerate() {
+                if i > 0 {
+                    ui_theme::separator(ui);
+                }
+                let size = if pack.installed {
+                    format_mb(pack.disk_bytes)
+                } else {
+                    format!("Chưa tải · {}", format_mb(pack.expected_bytes))
+                };
+                ui_theme::tagged_row(ui, pack.name, pack.quantization, &size, |ui| {
+                    if !pack.installed {
+                        ui.add_enabled_ui(!downloading, |ui| {
+                            if ui_theme::button(ui, "Tải", ButtonKind::Secondary).clicked() {
+                                action = Some((Self::download_pack, pack.id));
+                            }
+                        });
+                        return;
+                    }
+                    ui.add_enabled_ui(!downloading && !capturing, |ui| {
+                        if ui_theme::button(ui, "Xóa", ButtonKind::Destructive).clicked() {
+                            action = Some((Self::delete_pack, pack.id));
+                        }
+                        if ui_theme::button(ui, "Tải lại", ButtonKind::Secondary).clicked() {
+                            action = Some((Self::redownload_pack, pack.id));
+                        }
+                    });
+                });
+            }
+            let busy = if downloading {
+                Some("Đang tải model, hãy đợi tải xong.")
+            } else if capturing {
+                Some("Dừng thu âm trước khi xóa hoặc tải lại.")
+            } else {
+                None
+            };
+            if let Some(busy) = busy {
+                ui.label(RichText::new(busy).size(11.5).color(TEXT_SECONDARY));
+            }
+            render_notice(ui, &self.pack_notice);
+        });
+        if let Some((run, pack)) = action {
+            run(self, pack);
+        }
+    }
+
+    fn render_storage_card(&mut self, ui: &mut egui::Ui) {
+        let downloading = self.is_downloading();
         let capturing = self.is_capturing_flag.load(Ordering::SeqCst);
         let stats = self.cache_stats;
         let mut clear = None;
@@ -1079,7 +1206,7 @@ impl VoiceTransApp {
             };
             ui_theme::row(ui, &title, Some(&hint), |ui| {
                 ui.add_enabled_ui(stats.removable_bytes() > 0 && !downloading && !capturing, |ui| {
-                    if ui_theme::button(ui, "Xóa toàn bộ mô hình & cache", ButtonKind::Destructive).clicked() {
+                    if ui_theme::button(ui, "Xóa toàn bộ", ButtonKind::Destructive).clicked() {
                         clear = Some(CacheScope::All);
                     }
                 });
@@ -1089,13 +1216,7 @@ impl VoiceTransApp {
             let path = self.models_dir.display().to_string();
             ui.add(egui::Label::new(RichText::new(&path).size(11.5).color(TEXT_SECONDARY)).truncate())
                 .on_hover_text(path);
-            if let Some(notice) = &self.cache_notice {
-                let (text, color) = match notice {
-                    Ok(text) => (text, TEXT_PRIMARY),
-                    Err(text) => (text, TEXT_DANGER),
-                };
-                ui.label(RichText::new(text).size(12.0).color(color));
-            }
+            render_notice(ui, &self.cache_notice);
         });
         if let Some(scope) = clear {
             self.clear_cache(scope);
@@ -1805,6 +1926,9 @@ mod main_window_tests {
             cache_stats: CacheStats::default(),
             cache_measured_downloading: false,
             cache_notice: None,
+            packs: Vec::new(),
+            pack_notice: None,
+            last_download: Vec::new(),
             float_viewport_id: float_viewport_id(),
         };
         app.shared.lock().unwrap().is_capturing = false;
@@ -2110,7 +2234,7 @@ mod main_window_tests {
     }
 
     const CLEAR_TEMP: &str = "Dọn dẹp cache tạm";
-    const CLEAR_ALL: &str = "Xóa toàn bộ mô hình & cache";
+    const CLEAR_ALL: &str = "Xóa toàn bộ";
 
     fn app_with_models(name: &str) -> VoiceTransApp {
         let dir = std::env::temp_dir().join(format!("voicetrans-ui-{name}-{}", std::process::id()));
@@ -2124,15 +2248,18 @@ mod main_window_tests {
         app
     }
 
-    /// Draws the storage card in the window's width, and returns every text with its place.
+    /// Draws the model and storage cards in the window's width, and returns every text with its place.
     fn storage_card(app: &mut VoiceTransApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 400.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 800.0))),
             events,
             ..Default::default()
         };
         let out = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.render_storage_card(ui));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_models_card(ui);
+                app.render_storage_card(ui);
+            });
         });
         out.shapes
             .iter()
@@ -2145,12 +2272,17 @@ mod main_window_tests {
 
     /// Clicks `label` and returns the texts on the card afterwards.
     fn click(app: &mut VoiceTransApp, label: &str) -> Vec<String> {
+        click_nth(app, label, 0)
+    }
+
+    /// Clicks the `n`th `label` from the top.
+    fn click_nth(app: &mut VoiceTransApp, label: &str, n: usize) -> Vec<String> {
         let ctx = egui::Context::default();
         ui_theme::install_fonts(&ctx, Vec::new());
         ui_theme::apply_theme(&ctx);
         storage_card(app, &ctx, Vec::new());
         let texts = storage_card(app, &ctx, Vec::new());
-        let pos = texts.iter().find(|(t, _)| t == label).expect(label).1.center();
+        let pos = texts.iter().filter(|(t, _)| t == label).nth(n).expect(label).1.center();
         let press = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -2160,6 +2292,198 @@ mod main_window_tests {
         storage_card(app, &ctx, vec![egui::Event::PointerMoved(pos), press(true)]);
         storage_card(app, &ctx, vec![press(false)]);
         storage_card(app, &ctx, Vec::new()).into_iter().map(|(t, _)| t).collect()
+    }
+
+    const PACK_DIRS: [&str; 4] = ["asr-sv", "nmt/envit5", "nmt/hachimi-zh-vi", "nmt/opus-mt-ja-en"];
+
+    /// A models folder with the engine and every model, 1 MB per pack, whose catalog points at a closed port.
+    fn app_with_packs(name: &str) -> VoiceTransApp {
+        let mut app = app_with_models(name);
+        let dir = app.models_dir.clone();
+        std::fs::remove_dir_all(dir.join("nmt")).unwrap();
+        let write = |rel: &str, size: usize| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0u8; size]).unwrap();
+        };
+        for lib in [model_manager::ort_lib_filename(), model_manager::sherpa_c_api_filename()] {
+            write(lib, 1);
+        }
+        for rel in [model_manager::ASR_TOKENS, "vad/silero_vad.onnx"] {
+            write(rel, 0);
+        }
+        write(model_manager::ASR_MODEL, 1_000_000);
+        let entry = |dir: &str| {
+            let dest = format!("{dir}/m.onnx");
+            write(&dest, 1_000_000);
+            format!(r#"{{"id":"{dest}","url":"http://127.0.0.1:1/m","sha256":"00","dest":"{dest}","size":2000000}}"#)
+        };
+        let nmt = PACK_DIRS[1..].iter().map(|d| entry(d)).collect::<Vec<_>>().join(",");
+        std::fs::write(dir.join("models.json"), format!(r#"{{"files":[],"nmt":[{nmt}]}}"#)).unwrap();
+        app.measure_cache();
+        app
+    }
+
+    fn set_downloading(app: &VoiceTransApp) {
+        *app.engine_state.lock().unwrap() = EngineState::Downloading { progress: 0.5, detail: "Đang tải nmt.envit5.encoder_model.onnx (42%)...".into() };
+    }
+
+    fn wait_for_download(app: &VoiceTransApp) {
+        for _ in 0..1000 {
+            if !app.is_downloading() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the download did not end");
+    }
+
+    #[test]
+    fn deleting_one_model_keeps_the_others_and_the_session_startable() {
+        let mut app = app_with_packs("delete-one");
+        let texts = click_nth(&mut app, "Xóa", 3); // ja-en; the source language is Chinese
+        assert!(texts.iter().any(|t| t == "Đã giải phóng 1.0 MB."), "{texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("Chưa tải")), "{texts:?}");
+        assert_eq!(PACK_DIRS.map(|d| app.models_dir.join(d).exists()), [true, true, true, false]);
+        assert_eq!(texts.iter().filter(|t| *t == "Tải").count(), 1);
+        assert_eq!(texts.iter().filter(|t| *t == "Tải lại").count(), 3);
+        assert_eq!(*app.engine_state.lock().unwrap(), EngineState::Ready);
+        assert!(app.ready_to_capture());
+
+        click_nth(&mut app, "Xóa", 2); // zh-vi, which is needed
+        assert!(matches!(*app.engine_state.lock().unwrap(), EngineState::Missing(_)));
+        app.set_source_mode(SourceMode::En);
+        assert_eq!(*app.engine_state.lock().unwrap(), EngineState::Ready, "English does not need it");
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_redownload_from_settings_keeps_the_model_and_the_session_startable() {
+        let mut app = app_with_packs("redownload");
+        click_nth(&mut app, "Tải lại", 1);
+        wait_for_download(&app);
+        assert!(matches!(*app.engine_state.lock().unwrap(), EngineState::Error(_)));
+        assert!(app.models_dir.join("nmt/envit5/m.onnx").exists());
+        assert_eq!(app.last_download, [ModelPackId::NmtEnVi], "for the retry button");
+        assert!(app.ready_to_capture(), "every needed file is still there");
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
+    }
+
+    #[test]
+    fn starting_without_a_needed_model_downloads_just_that_one() {
+        let mut app = app_with_packs("needed");
+        for dir in [PACK_DIRS[2], PACK_DIRS[3]] {
+            std::fs::remove_dir_all(app.models_dir.join(dir)).unwrap();
+        }
+        assert!(!app.ready_to_capture());
+        assert_eq!(app.last_download, [ModelPackId::NmtZhVi]);
+        wait_for_download(&app);
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
+    }
+
+    #[test]
+    fn starting_during_a_download_leaves_the_download_alone() {
+        let mut app = app_with_packs("start-busy");
+        std::fs::remove_dir_all(app.models_dir.join(PACK_DIRS[2])).unwrap();
+        set_downloading(&app);
+        assert!(!app.ready_to_capture());
+        assert!(app.is_downloading() && app.last_download.is_empty());
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
+    }
+
+    #[test]
+    fn model_buttons_do_nothing_while_the_files_are_in_use() {
+        let mut app = app_with_packs("pack-busy");
+        std::fs::remove_dir_all(app.models_dir.join(PACK_DIRS[3])).unwrap();
+        app.measure_cache();
+        for downloading in [false, true] {
+            app.is_capturing_flag.store(!downloading, Ordering::SeqCst);
+            if downloading {
+                set_downloading(&app);
+                click(&mut app, "Tải");
+                app.download_pack(ModelPackId::NmtJaEn);
+            }
+            for n in 0..3 {
+                click_nth(&mut app, "Xóa", n);
+                click_nth(&mut app, "Tải lại", n);
+            }
+            app.delete_pack(ModelPackId::NmtEnVi);
+            app.redownload_pack(ModelPackId::NmtEnVi);
+            assert_eq!(app.is_downloading(), downloading);
+            assert!(PACK_DIRS[..3].iter().all(|d| app.models_dir.join(d).exists()));
+            assert!(app.last_download.is_empty() && app.pack_notice.is_none());
+        }
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_model_can_be_downloaded_while_capturing() {
+        let mut app = app_with_packs("download-live");
+        std::fs::remove_dir_all(app.models_dir.join(PACK_DIRS[3])).unwrap();
+        app.measure_cache();
+        app.is_capturing_flag.store(true, Ordering::SeqCst);
+        click(&mut app, "Tải");
+        assert_eq!(app.last_download, [ModelPackId::NmtJaEn]);
+        wait_for_download(&app);
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
+    }
+
+    #[test]
+    fn a_finished_download_of_one_model_still_reports_the_needed_ones() {
+        let mut app = app_with_packs("finished");
+        std::fs::remove_dir_all(app.models_dir.join(PACK_DIRS[2])).unwrap();
+        set_downloading(&app);
+        app.sync_download_state();
+        *app.engine_state.lock().unwrap() = EngineState::Ready; // the ja-en download ended well
+        app.sync_download_state();
+        assert!(matches!(*app.engine_state.lock().unwrap(), EngineState::Missing(_)));
+        assert!(!app.packs[2].installed, "the list is measured again");
+        std::fs::remove_dir_all(&app.models_dir).unwrap();
+    }
+
+    #[test]
+    fn the_model_list_fits_the_settings_window_in_every_state() {
+        // Tall enough to show every row; then the real sizes.
+        let sizes = [[SETTINGS_SIZE[0], 1600.0], [SETTINGS_MIN_SIZE[0], 1600.0], SETTINGS_SIZE, SETTINGS_MIN_SIZE];
+        for size in sizes {
+            for installed in [true, false] {
+                for (capturing, downloading) in [(false, false), (true, false), (false, true)] {
+                    let mut app = app_with_packs("list-fit");
+                    if !installed {
+                        for dir in PACK_DIRS {
+                            std::fs::remove_dir_all(app.models_dir.join(dir)).unwrap();
+                        }
+                    }
+                    app.settings_open = true;
+                    app.is_capturing_flag.store(capturing, Ordering::SeqCst);
+                    if downloading {
+                        set_downloading(&app);
+                    }
+                    app.pack_notice = Some(Ok("Đã giải phóng 142.7 MB.".into()));
+                    app.measure_cache();
+                    let (_, settings) = Windows::new(MAIN_SIZE, size).settle(&mut app);
+                    let settings = settings.expect("settings window");
+                    settings.assert_fits();
+                    std::fs::remove_dir_all(&app.models_dir).unwrap();
+                    if size[1] < 1000.0 {
+                        continue;
+                    }
+                    let count = |text: &str| settings.texts.iter().filter(|(t, _)| t == text).count();
+                    assert_eq!(count("int8"), 4);
+                    let buttons = if installed { (4, 4, 0) } else { (0, 0, 4) };
+                    assert_eq!((count("Xóa"), count("Tải lại"), count("Tải")), buttons);
+                    assert!(settings.find("Mô hình đã lượng tử hóa (int8)").is_some());
+                    let right = size[0] - WINDOW_MARGIN;
+                    for pack in ModelPackId::ALL {
+                        let name = settings.find(pack.name()).unwrap_or_else(|| panic!("{pack:?} is missing"));
+                        assert!(name.height() < 20.0, "{pack:?} wraps: {name:?}");
+                    }
+                    for (text, rect) in &settings.texts {
+                        assert!(rect.right() <= right, "{text} runs into the margin: {rect:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
