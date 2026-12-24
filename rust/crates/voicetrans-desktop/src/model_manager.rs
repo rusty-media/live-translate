@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use voicetrans_core::translate::SourceMode;
 
+use crate::shared_store;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineState {
     Checking,
@@ -626,10 +628,16 @@ fn download_files(
     let total: u64 = entries.iter().map(|f| f.size.max(1)).sum::<u64>().max(1);
     let mut done = 0u64;
     let mut failures: Vec<String> = Vec::new();
+    // Files shared with the user's other apps (docs/shared-models.md); None: private copies only.
+    let shared = shared_store::shared_dir();
     for f in entries {
         let weight = f.size.max(1);
         let dest = models_dir.join(&f.dest);
-        if !force && verify_sha256(&dest, &f.sha256) {
+        let verify = |p: &Path| verify_sha256(p, &f.sha256);
+        if !force && verify(&dest) {
+            if let Some(shared) = &shared {
+                shared_store::share_existing(&dest, &f.sha256, shared, &verify);
+            }
             done += weight;
             continue;
         }
@@ -637,6 +645,20 @@ fn download_files(
         on_progress(at(0.0), format!("Đang tải {}...", f.id));
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        // A forced download skips the shared folder and fetches a fresh private copy.
+        if let Some(shared) = shared.as_ref().filter(|_| !force) {
+            // From the shared folder when another app has it; otherwise downloaded there (resumable) and linked.
+            let mut fetch = |part: &Path| {
+                download_to_file(&f.url, part, &|frac| {
+                    on_progress(at(frac), format!("Đang tải {} ({:.0}%)...", f.id, frac * 100.0));
+                })
+            };
+            match shared_store::place(&dest, &f.sha256, shared, &verify, &mut fetch) {
+                Ok(()) => done += weight,
+                Err(e) => failures.push(format!("{}: {e}", f.id)),
+            }
+            continue;
         }
         let tmp = dest.with_extension("tmp");
         // A network error on one file keeps its partial .tmp (resumed next run) and the files already

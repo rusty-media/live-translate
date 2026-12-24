@@ -85,6 +85,12 @@ fun AppRoot(
                         onRequestBattery = actions.onRequestBattery, onAutoStop = vm2::setAutoStop,
                         onDraftTranslation = vm2::setDraftTranslation, onSourceMode = vm2::setSourceMode,
                         onReopenBackgroundSetup = { nav.navigate(Routes.BACKGROUND_SETUP) }, overlayControls = vm2.overlayController,
+                        onRequestSharedModels = {
+                            if (Build.VERSION.SDK_INT >= 30) context.startActivity(
+                                Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}"))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        },
                     ),
                     onBack = { nav.popBackStack() },
                 )

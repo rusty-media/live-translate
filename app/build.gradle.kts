@@ -19,6 +19,8 @@ android {
 
     defaultConfig {
         applicationId = "io.github.thanhngochoang.voicetrans"
+        // A second install for testing model sharing between apps: ./gradlew assembleDebug -PappIdSuffix=.peer
+        providers.gradleProperty("appIdSuffix").orNull?.let { applicationIdSuffix = it }
         minSdk = 29
         targetSdk = 37
         versionCode = buildNumber ?: 1
