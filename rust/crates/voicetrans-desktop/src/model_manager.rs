@@ -180,11 +180,149 @@ pub fn check_missing_components(models_dir: &Path) -> Vec<String> {
     missing
 }
 
+/// Folders inside the models folder that hold downloaded models (`asr` is left over from older catalogs).
+const MODEL_DIRS: [&str; 5] = ["asr", "asr-sv", "vad", "tagging", "nmt"];
+/// Endings of partial downloads and of archives that are only needed until they are unpacked.
+const TEMP_SUFFIXES: [&str; 4] = [".part", ".tmp", ".zip", ".tar.bz2"];
+const ENGINE_SUFFIXES: [&str; 3] = [".dll", ".so", ".dylib"];
+
+/// Disk use of the models folder, in bytes. Files the app did not download (`models.json` included) are not
+/// counted, and never deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Partial downloads and leftover archives.
+    pub temp_bytes: u64,
+    /// Models plus the engine libraries.
+    pub models_bytes: u64,
+    /// The part of `models_bytes` taken by the engine libraries, which [`clear_all_models_cache`] keeps.
+    pub engine_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl CacheStats {
+    /// What [`clear_all_models_cache`] would free.
+    pub fn removable_bytes(&self) -> u64 {
+        self.total_bytes - self.engine_bytes
+    }
+}
+
+fn has_suffix(path: &Path, suffixes: &[&str]) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    suffixes.iter().any(|s| name.ends_with(s))
+}
+
+/// The regular files directly in `dir`, or in its whole tree if `recursive`, with their sizes. Symbolic links are
+/// not followed, so nothing outside the models folder is ever counted or deleted.
+fn list_files(dir: &Path, recursive: bool, out: &mut Vec<(PathBuf, u64)>) {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        // `DirEntry::metadata` does not follow links either.
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() {
+            out.push((entry.path(), meta.len()));
+        } else if recursive && meta.is_dir() {
+            list_files(&entry.path(), true, out);
+        }
+    }
+}
+
+fn files_in_model_dirs(models_dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut files = Vec::new();
+    for name in MODEL_DIRS {
+        list_files(&models_dir.join(name), true, &mut files);
+    }
+    files
+}
+
+fn files_in_root(models_dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut files = Vec::new();
+    // The models folder itself may be a link the user made.
+    if let Ok(root) = models_dir.canonicalize() {
+        list_files(&root, false, &mut files);
+    }
+    files
+}
+
+pub fn inspect_cache(models_dir: &Path) -> CacheStats {
+    let mut stats = CacheStats::default();
+    for (path, size) in files_in_model_dirs(models_dir) {
+        if has_suffix(&path, &TEMP_SUFFIXES) {
+            stats.temp_bytes += size;
+        } else {
+            stats.models_bytes += size;
+        }
+    }
+    for (path, size) in files_in_root(models_dir) {
+        if has_suffix(&path, &TEMP_SUFFIXES) {
+            stats.temp_bytes += size;
+        } else if has_suffix(&path, &ENGINE_SUFFIXES) {
+            stats.models_bytes += size;
+            stats.engine_bytes += size;
+        }
+    }
+    stats.total_bytes = stats.temp_bytes + stats.models_bytes;
+    stats
+}
+
+/// Deletes partial downloads and leftover archives, and returns the bytes freed. Not to be called during a
+/// download. A file that cannot be deleted does not keep the others from being deleted.
+pub fn clear_temp_cache(models_dir: &Path) -> Result<u64, String> {
+    let mut freed = 0;
+    let mut failures = Vec::new();
+    for (path, size) in files_in_root(models_dir).into_iter().chain(files_in_model_dirs(models_dir)) {
+        if !has_suffix(&path, &TEMP_SUFFIXES) {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => freed += size,
+            Err(e) => failures.push(format!("{}: {e}", path.display())),
+        }
+    }
+    cleared(freed, failures)
+}
+
+/// Deletes every downloaded model and all temp files, and returns the bytes freed. Not to be called while
+/// capturing or downloading. Keeps `models.json` and the engine libraries, which stay loaded in this process once
+/// a session has run.
+pub fn clear_all_models_cache(models_dir: &Path) -> Result<u64, String> {
+    let mut failures = Vec::new();
+    let mut freed = clear_temp_cache(models_dir).unwrap_or_else(|e| {
+        failures.push(e);
+        0
+    });
+    for name in MODEL_DIRS {
+        let dir = models_dir.join(name);
+        let mut files = Vec::new();
+        list_files(&dir, true, &mut files);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => freed += files.iter().map(|(_, size)| size).sum::<u64>(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("{}: {e}", dir.display())),
+        }
+    }
+    cleared(freed, failures)
+}
+
+fn cleared(freed: u64, failures: Vec<String>) -> Result<u64, String> {
+    if failures.is_empty() {
+        Ok(freed)
+    } else {
+        Err(format!("Không xóa được {}", failures.join("; ")))
+    }
+}
+
 pub fn spawn_download_missing(
     models_dir: PathBuf,
     state: Arc<Mutex<EngineState>>,
     on_update: impl Fn() + Send + 'static,
 ) {
+    // Set before the thread starts: it first hashes the files on disk, and they must not be cleared meanwhile.
+    if let Ok(mut guard) = state.lock() {
+        *guard = EngineState::Downloading { progress: 0.0, detail: "Đang chuẩn bị tải model…".into() };
+    }
     std::thread::spawn(move || {
         let set_state = |s: EngineState| {
             if let Ok(mut guard) = state.lock() {
@@ -568,5 +706,97 @@ mod tests {
         let missing = check_missing_components(&dir);
         assert!(missing.iter().all(|m| !m.starts_with("nmt/")), "{missing:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A models folder with models (30 bytes), an engine library (7), temp files (15) and files to keep.
+    fn filled_dir(name: &str) -> PathBuf {
+        let dir = empty_dir(name);
+        for (rel, size) in [
+            ("asr/old.onnx", 1),
+            (ASR_MODEL, 10),
+            ("vad/silero_vad.onnx", 4),
+            ("tagging/model.int8.onnx", 5),
+            ("nmt/envit5/encoder_model.onnx", 10),
+            (ort_lib_filename(), 7),
+            ("nmt/envit5/decoder_model_merged.tmp", 8),
+            ("asr-sv/model.int8.onnx.part", 1),
+            ("sherpa_engine.tar.bz2.tmp", 2),
+            ("old.tar.bz2", 3),
+            ("old.ZIP", 1),
+            ("models.json", 100),
+            ("config.json", 100),
+            ("my-stuff/backup.zip", 100),
+        ] {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0u8; size]).unwrap();
+        }
+        dir
+    }
+
+    fn assert_kept(dir: &Path) {
+        for rel in ["models.json", "config.json", "my-stuff/backup.zip", ort_lib_filename()] {
+            assert!(dir.join(rel).exists(), "{rel} was deleted");
+        }
+    }
+
+    #[test]
+    fn inspect_cache_splits_temp_files_from_models() {
+        let dir = filled_dir("inspect");
+        let stats = inspect_cache(&dir);
+        let expected = CacheStats { temp_bytes: 15, models_bytes: 37, engine_bytes: 7, total_bytes: 52 };
+        assert_eq!(stats, expected);
+        assert_eq!(stats.removable_bytes(), 45);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_models_folder_is_an_empty_cache() {
+        let dir = empty_dir("absent").join("models");
+        assert_eq!(inspect_cache(&dir), CacheStats::default());
+        assert_eq!(clear_temp_cache(&dir), Ok(0));
+        assert_eq!(clear_all_models_cache(&dir), Ok(0));
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn clear_temp_cache_keeps_the_models() {
+        let dir = filled_dir("temp");
+        assert_eq!(clear_temp_cache(&dir), Ok(15));
+        let stats = inspect_cache(&dir);
+        assert_eq!((stats.temp_bytes, stats.models_bytes), (0, 37));
+        assert_kept(&dir);
+        assert_eq!(clear_temp_cache(&dir), Ok(0));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clear_all_models_cache_keeps_the_engine_and_other_files() {
+        let dir = filled_dir("all");
+        assert_eq!(clear_all_models_cache(&dir), Ok(45));
+        assert_eq!(inspect_cache(&dir).removable_bytes(), 0);
+        assert!(MODEL_DIRS.iter().all(|d| !dir.join(d).exists()));
+        assert_kept(&dir);
+        assert!(check_missing_components(&dir).iter().any(|m| m == ASR_MODEL));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_never_follows_links_out_of_the_models_folder() {
+        let dir = empty_dir("link");
+        let outside = dir.join("outside");
+        let models = dir.join("models");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(models.join("nmt")).unwrap();
+        fs::write(outside.join("a.onnx"), b"x").unwrap();
+        fs::write(outside.join("a.tmp"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, models.join("vad")).unwrap();
+        std::os::unix::fs::symlink(&outside, models.join("nmt/linked")).unwrap();
+        assert_eq!(inspect_cache(&models), CacheStats::default());
+        assert_eq!(clear_all_models_cache(&models), Ok(0));
+        assert!(!models.join("vad").exists());
+        assert!(outside.join("a.onnx").exists() && outside.join("a.tmp").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
