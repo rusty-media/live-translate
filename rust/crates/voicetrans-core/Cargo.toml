@@ -11,3 +11,4 @@ tokio = { version = "1", features = ["sync", "rt"] }
 serde_json = "1"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
 unicode-normalization = "0.1"
+nnnoiseless = { version = "0.5.2", default-features = false }
