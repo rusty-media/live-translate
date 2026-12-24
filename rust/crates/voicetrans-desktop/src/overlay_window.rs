@@ -169,6 +169,8 @@ pub struct VoiceTransApp {
     engine_state: Arc<Mutex<EngineState>>,
     models_dir: std::path::PathBuf,
     is_capturing_flag: Arc<AtomicBool>,
+    /// `config.noise_suppression`, for the running pipeline.
+    noise_suppression: Arc<AtomicBool>,
     audio_rx: Option<mpsc::Receiver<Vec<f32>>>,
     pipeline_audio_tx: Option<mpsc::Sender<Vec<f32>>>,
     pipeline_event_rx: Option<std::sync::mpsc::Receiver<PipelineEvent>>,
@@ -234,6 +236,7 @@ impl VoiceTransApp {
             FLOAT_SUB_SIZE.1,
         );
         let source_mode = config.source_mode;
+        let noise_suppression = Arc::new(AtomicBool::new(config.noise_suppression));
         let shared = Arc::new(Mutex::new(SharedOverlayState {
             config,
             blocks: Vec::new(),
@@ -267,6 +270,7 @@ impl VoiceTransApp {
             engine_state,
             models_dir,
             is_capturing_flag,
+            noise_suppression,
             audio_rx: None,
             pipeline_audio_tx: None,
             pipeline_event_rx: None,
@@ -474,6 +478,7 @@ impl VoiceTransApp {
             self.pipeline_handle = Some(pipeline::spawn_asr_translate_pipeline(
                 self.models_dir.clone(),
                 source_mode,
+                self.noise_suppression.clone(),
                 self.is_capturing_flag.clone(),
                 pipe_rx,
                 ev_tx,
@@ -505,6 +510,12 @@ impl VoiceTransApp {
             self.toggle_capture();
             self.toggle_capture();
         }
+    }
+
+    /// Saves the choice; a running session follows it from the next audio chunk on.
+    fn set_noise_suppression(&self, on: bool) {
+        self.noise_suppression.store(on, Ordering::Relaxed);
+        self.edit_config(|c| c.noise_suppression = on);
     }
 
     fn load_demo_blocks(&self) {
@@ -1024,6 +1035,8 @@ impl VoiceTransApp {
             ui.add_space(10.0);
             self.render_translation_card(ui, snapshot);
             ui.add_space(10.0);
+            self.render_audio_card(ui, snapshot);
+            ui.add_space(10.0);
             self.render_models_card(ui);
             ui.add_space(10.0);
             self.render_storage_card(ui);
@@ -1080,6 +1093,19 @@ impl VoiceTransApp {
             ui_theme::row(ui, "Vị trí", Some("Cạnh dưới màn hình chính."), |ui| {
                 if ui_theme::button(ui, "Đặt lại vị trí", ButtonKind::Secondary).clicked() {
                     self.reset_float_position();
+                }
+            });
+        });
+    }
+
+    fn render_audio_card(&self, ui: &mut egui::Ui, snapshot: &SharedOverlayState) {
+        ui_theme::card(ui, Some("Âm thanh"), |ui| {
+            let mut on = snapshot.config.noise_suppression;
+            let title = "Lọc nhiễu & tách tạp âm";
+            let hint = "Cắt ù < 80 Hz và lọc tạp âm cho VAD trước khi nhận diện";
+            ui_theme::row(ui, title, Some(hint), |ui| {
+                if ui_theme::switch(ui, &mut on, title) {
+                    self.set_noise_suppression(on);
                 }
             });
         });
@@ -1912,6 +1938,7 @@ mod main_window_tests {
             engine_state: Arc::new(Mutex::new(EngineState::Ready)),
             models_dir: std::path::PathBuf::from("/nonexistent/models"),
             is_capturing_flag: Arc::new(AtomicBool::new(false)),
+            noise_suppression: Arc::new(AtomicBool::new(true)),
             audio_rx: None,
             pipeline_audio_tx: None,
             pipeline_event_rx: None,
@@ -2155,7 +2182,7 @@ mod main_window_tests {
                 let settings = settings.expect("settings window");
                 settings.assert_fits();
                 if settings_size == every_row {
-                    for row in ["Nội dung", "Đặt lại vị trí", "Kiểm tra lại", CLEAR_ALL, "Ứng dụng"] {
+                    for row in ["Nội dung", "Đặt lại vị trí", "Kiểm tra lại", "Lọc nhiễu & tách tạp âm", CLEAR_ALL, "Ứng dụng"] {
                         assert!(settings.find(row).is_some(), "{row} is missing");
                     }
                     // The float sub changes monitor by being dragged there, not from Settings.
@@ -2192,6 +2219,17 @@ mod main_window_tests {
                 }
                 assert!(left <= size[0] - WINDOW_MARGIN, "segments end at {left} at {size:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_noise_switch_reaches_the_settings_and_the_running_pipeline() {
+        let app = app(false);
+        let state = || (app.shared.lock().unwrap().config.noise_suppression, app.noise_suppression.load(Ordering::Relaxed));
+        assert_eq!(state(), (true, true));
+        for on in [false, true] {
+            app.set_noise_suppression(on);
+            assert_eq!(state(), (on, on));
         }
     }
 

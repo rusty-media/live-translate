@@ -9,7 +9,7 @@ use voicetrans_core::translate::SourceMode;
 pub const BG_OPACITY_MIN: f32 = 0.0;
 pub const BG_OPACITY_MAX: f32 = 0.95;
 
-fn default_minimize_to_tray() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -26,8 +26,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub source_mode: SourceMode,
     pub overlay_position: Option<SavedOverlayPosition>,
-    #[serde(default = "default_minimize_to_tray")]
+    #[serde(default = "default_true")]
     pub minimize_to_tray_on_close: bool,
+    /// Remove low-frequency hum before speech recognition, and background noise from what the VAD hears.
+    #[serde(default = "default_true")]
+    pub noise_suppression: bool,
 }
 
 impl Default for AppConfig {
@@ -41,6 +44,7 @@ impl Default for AppConfig {
             source_mode: SourceMode::default(),
             overlay_position: None,
             minimize_to_tray_on_close: true,
+            noise_suppression: true,
         }
     }
 }
@@ -109,6 +113,7 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str(old).expect("old config must still load");
         assert_eq!(cfg.source_mode, SourceMode::Zh);
         assert_eq!(cfg.text_size, 24.0);
+        assert!(cfg.noise_suppression, "on unless the user turned it off");
         assert!(!serde_json::to_string(&cfg).unwrap().contains("target_lang"));
     }
 
@@ -132,6 +137,14 @@ mod tests {
         let back: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back.source_mode, SourceMode::En);
         assert_eq!(AppConfig::default().source_mode, SourceMode::Zh);
+    }
+
+    #[test]
+    fn noise_suppression_round_trips() {
+        let cfg = AppConfig { noise_suppression: false, ..AppConfig::default() };
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!back.noise_suppression);
+        assert!(AppConfig::default().noise_suppression);
     }
 
     #[test]

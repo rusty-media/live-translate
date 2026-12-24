@@ -8,3 +8,4 @@ pub mod runtime;
 pub mod nmt;
 pub mod chrf;
 pub mod segmenter;
+pub mod denoise;
