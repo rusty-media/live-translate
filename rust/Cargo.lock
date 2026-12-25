@@ -4938,7 +4938,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voicetrans-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "nnnoiseless",
  "ort",
@@ -4951,7 +4951,7 @@ dependencies = [
 
 [[package]]
 name = "voicetrans-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bzip2-rs",
  "cc",
@@ -4976,7 +4976,7 @@ dependencies = [
 
 [[package]]
 name = "voicetrans-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "thiserror 2.0.21",
  "uniffi",
