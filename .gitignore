@@ -32,9 +32,6 @@ spike-out/
 .build/
 macos/**/.build/
 macos/build/
-macos/Engines/llama.cpp/
-macos/Engines/bin/*.dylib*
-macos/Engines/bin-m4/*.dylib*
 *.xcodeproj/
 *.xcworkspace/
 
