@@ -1,4 +1,6 @@
 name: Release
+# Shown in the list of runs instead of the commit title: "Release · patch".
+run-name: "Release · ${{ inputs.bump }}"
 
 # Started by hand on main (Actions → Release → Run workflow, or `gh workflow run release.yml -f bump=patch`).
 # Raises the version (scripts/bump-version.sh) and commits it to main, builds every platform from that commit

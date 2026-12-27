@@ -1,4 +1,6 @@
 name: Test
+# Shown in the list of runs instead of the commit title: "Test · PR #7" or "Test · main".
+run-name: "Test · ${{ github.event_name == 'pull_request' && format('PR #{0}', github.event.pull_request.number) || github.ref_name }}"
 
 # Every pull request into main, and main itself after a merge. Only runs on main save the caches (a cache saved on
 # a PR branch is never read by another branch); PRs read the caches of main. Releases are built by release.yml,
