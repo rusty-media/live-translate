@@ -1,23 +1,79 @@
-name: Build All Platforms
+name: Release
 
+# Started by hand on main (Actions → Release → Run workflow, or `gh workflow run release.yml -f bump=patch`).
+# Raises the version (scripts/bump-version.sh) and commits it to main, builds every platform from that commit
+# without running the tests (test.yml runs them on every PR and on main), then publishes release vX.Y.Z.
 on:
-  push:
-    branches: [ main ]
-  # Temporarily disabled PR validation workflow; run checks locally before merging.
-  # pull_request:
-  #   branches: [ main ]
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Part of the version to raise (none releases the current VERSION; refused if its tag exists)
+        type: choice
+        options: [ patch, minor, major, none ]
+        default: patch
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  android:
+  version:
+    name: Bump version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      code: ${{ steps.bump.outputs.code }}
+      sha: ${{ steps.bump.outputs.sha }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Start the release from main, not ${{ github.ref }}"
+          exit 1
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Refuses before anything is built when the tag exists already, so a rerun never publishes twice.
+      - name: Bump, commit and push the version
+        id: bump
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          VERSION=$(scripts/bump-version.sh "$BUMP")
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::Tag v$VERSION exists already; choose patch, minor or major"
+            exit 1
+          fi
+          IFS=. read -r X Y Z <<<"$VERSION"
+          CODE=$((X * 10000 + Y * 100 + Z))
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "chore: release v$VERSION"
+            git push origin HEAD:main
+          fi
+          {
+            echo "version=$VERSION"
+            echo "code=$CODE"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing v$VERSION (versionCode $CODE) from $(git rev-parse --short HEAD)"
+
+  build-android:
     name: Android APK
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
 
       - name: Set up JDK 21 (Zulu)
         uses: actions/setup-java@v6
@@ -30,11 +86,6 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v5
-
-      # The models are not in the repo or the APK: the app downloads them on first run. Fetching them here checks
-      # that every file in models.json is published with the right SHA-256, and gives the unit tests the NMT files.
-      - name: Fetch models
-        run: scripts/fetch-models.sh
 
       - name: Decode release keystore
         env:
@@ -54,32 +105,27 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      # Its own cache (job id build-android), apart from the test cache; the NDK version is part of the key.
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
+          key: ndk-28.2.13676358
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-ndk and the NDK
         run: |
           cargo install cargo-ndk --locked --version 4.1.2
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358"
+          if [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" > /dev/null
+          fi
 
-      - name: Run Rust core and FFI tests
-        working-directory: rust
-        run: cargo test -p voicetrans-core -p voicetrans-ffi --features voicetrans-ffi/test-hooks
-
-      - name: Check the generated Kotlin bindings are current
-        run: |
-          scripts/gen-uniffi.sh
-          git diff --exit-code app/src/main/java/io/github/thanhngochoang/voicetrans/core/ffi
-          test -z "$(git status --porcelain -- app/src/main/java/io/github/thanhngochoang/voicetrans/core/ffi)"
-
-      - name: Run unit tests and build Release APK
+      - name: Build Release APK
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon -PbuildNumber=${{ github.run_number }}
+        run: ./gradlew assembleRelease --no-daemon -Prelease
 
       - name: Check 16 KB alignment of the native libraries
         run: scripts/check-so-alignment.sh app/build/outputs/apk/release/app-release.apk
@@ -109,12 +155,15 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  windows:
+  build-windows:
     name: Windows App (Rust)
+    needs: version
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -122,23 +171,20 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
-
-      - name: Run unit tests
-        working-directory: rust
-        run: cargo test -p voicetrans-desktop -p voicetrans-ffi --features voicetrans-ffi/test-hooks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build Windows release binary and installer
         working-directory: rust
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/models | Out-Null
-          cargo build --release --bin voicetrans-desktop
+          cargo build --locked --release --bin voicetrans-desktop
           Copy-Item target/release/voicetrans-desktop.exe dist/VoiceTrans.exe -Force
           Copy-Item -Recurse -Force ../app/src/main/assets/models/* dist/models/
-          cargo build --release --bin VoiceTrans-Setup
+          cargo build --locked --release --bin VoiceTrans-Setup
           Copy-Item target/release/VoiceTrans-Setup.exe dist/VoiceTrans-Setup.exe -Force
 
       - name: Upload Windows App
@@ -149,12 +195,15 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  linux:
+  build-linux:
     name: Linux App (Rust)
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
 
       - name: Install Linux desktop dependencies
         run: |
@@ -165,18 +214,15 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
-
-      - name: Run unit tests
-        working-directory: rust
-        run: cargo test -p voicetrans-desktop -p voicetrans-ffi --features voicetrans-ffi/test-hooks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build Linux release binary
         working-directory: rust
         run: |
-          cargo build --release --bin voicetrans-desktop
+          cargo build --locked --release --bin voicetrans-desktop
           mkdir -p dist-linux/models
           cp target/release/voicetrans-desktop dist-linux/VoiceTrans
           chmod +x dist-linux/VoiceTrans
@@ -191,33 +237,34 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  macos:
-    name: macOS App (Rust + Swift Core)
+  build-macos:
+    name: macOS App (Rust)
+    needs: version
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Test Swift VoiceTransCore
-        working-directory: macos/Packages/VoiceTransCore
-        run: swift test
+        with:
+          ref: ${{ needs.version.outputs.sha }}
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Run Rust unit tests and build macOS binary
+      - name: Build macOS binary
         working-directory: rust
-        run: |
-          cargo test -p voicetrans-desktop -p voicetrans-ffi --features voicetrans-ffi/test-hooks
-          cargo build --release --bin voicetrans-desktop
+        run: cargo build --locked --release --bin voicetrans-desktop
 
       - name: Package VoiceTrans VI.app (Rust)
         working-directory: rust
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          CODE: ${{ needs.version.outputs.code }}
         run: |
           BUNDLE_DIR="dist-macos/VoiceTrans VI.app"
           rm -rf "$BUNDLE_DIR"
@@ -252,9 +299,9 @@ jobs:
               <key>CFBundlePackageType</key>
               <string>APPL</string>
               <key>CFBundleShortVersionString</key>
-              <string>0.2.0</string>
+              <string>0.0.0</string>
               <key>CFBundleVersion</key>
-              <string>2</string>
+              <string>0</string>
               <key>LSMinimumSystemVersion</key>
               <string>14.0</string>
               <key>NSHighResolutionCapable</key>
@@ -264,9 +311,8 @@ jobs:
           </dict>
           </plist>
           EOF
-          VERSION="$(tr -d '[:space:]' < ../VERSION)"
           plutil -replace CFBundleShortVersionString -string "$VERSION" "$BUNDLE_DIR/Contents/Info.plist"
-          plutil -replace CFBundleVersion -string "${{ github.run_number }}" "$BUNDLE_DIR/Contents/Info.plist"
+          plutil -replace CFBundleVersion -string "$CODE" "$BUNDLE_DIR/Contents/Info.plist"
           codesign --force --deep --sign - "$BUNDLE_DIR"
           ditto -c -k --sequesterRsrc --keepParent "$BUNDLE_DIR" "dist-macos/VoiceTrans-macOS.zip"
 
@@ -278,22 +324,18 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  publish-release:
+  publish:
     name: Publish Release (Keep Latest 2)
-    # macOS is not in `needs`: macOS arm64 runners are sometimes unavailable, and the
-    # release must not wait on them. The "Wait for the macOS app" step gives the macOS
-    # job 3 minutes to get a runner; if it has none, the release goes out without it.
-    needs: [android, windows, linux]
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    # macOS is not in `needs`: macOS arm64 runners are sometimes unavailable, and the release must not wait on
+    # them. The "Wait for the macOS app" step waits up to 3 minutes for the macOS job to get a runner, counted from
+    # when this job starts looking; once it runs, the release waits for it to finish.
+    needs: [version, build-android, build-windows, build-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Download all artifacts
+      - name: Download the Android, Windows and Linux builds
         uses: actions/download-artifact@v8
         with:
           path: release-assets
@@ -302,7 +344,7 @@ jobs:
         id: mac
         env:
           GH_TOKEN: ${{ github.token }}
-          JOB_NAME: macOS App (Rust + Swift Core)
+          JOB_NAME: macOS App (Rust)
           API: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs
         run: |
           START=$(date +%s)
@@ -312,13 +354,12 @@ jobs:
             if [ -z "$JOB" ]; then REASON="macOS job not found"; break; fi
             STATUS=$(jq -r '.status' <<<"$JOB")
             CONCLUSION=$(jq -r '.conclusion // ""' <<<"$JOB")
-            CREATED=$(date -d "$(jq -r '.created_at' <<<"$JOB")" +%s)
             NOW=$(date +%s)
             echo "macOS job: status=$STATUS conclusion=$CONCLUSION"
             if [ "$STATUS" = completed ]; then
               if [ "$CONCLUSION" = success ]; then OK=true; else REASON="macOS job $CONCLUSION"; fi
               break
-            elif [ "$STATUS" != in_progress ] && [ $((NOW - CREATED)) -ge 180 ]; then
+            elif [ "$STATUS" != in_progress ] && [ $((NOW - START)) -ge 180 ]; then
               REASON="no macOS runner within 3 minutes"
               break
             elif [ $((NOW - START)) -ge 3600 ]; then
@@ -341,10 +382,13 @@ jobs:
       - name: Create GitHub Release and prune older releases (keep 2)
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          SHA: ${{ needs.version.outputs.sha }}
           MAC_OK: ${{ steps.mac.outputs.ok }}
           MAC_REASON: ${{ steps.mac.outputs.reason }}
         run: |
-          TAG="v$(tr -d '[:space:]' < VERSION)-${{ github.run_number }}"
+          TAG="v$VERSION"
           mkdir -p upload
           cp release-assets/voicetrans-android-release-apk/app-release.apk upload/VoiceTrans-Android.apk
           cp release-assets/voicetrans-windows-x64/VoiceTrans-Setup.exe upload/VoiceTrans-Windows-Setup.exe
@@ -352,14 +396,13 @@ jobs:
           cp release-assets/voicetrans-linux-x64/VoiceTrans-Linux-x64.tar.gz upload/VoiceTrans-Linux-x64.tar.gz
           if [ "$MAC_OK" = true ]; then
             cp release-assets/voicetrans-macos-app/VoiceTrans-macOS.zip upload/VoiceTrans-macOS.zip
-            NOTES="Automated multi-platform build (Android APK, Windows Setup/Portable, macOS .app, Linux)."
+            NOTES="VoiceTrans VI $VERSION: Android APK, Windows Setup/Portable, macOS .app, Linux."
           else
-            NOTES="Automated multi-platform build (Android APK, Windows Setup/Portable, Linux). No macOS app in this release: $MAC_REASON."
+            NOTES="VoiceTrans VI $VERSION: Android APK, Windows Setup/Portable, Linux. No macOS app in this release: $MAC_REASON."
           fi
 
-          gh release create "$TAG" upload/* \
-            --title "VoiceTrans VI $TAG" \
-            --notes "$NOTES"
+          # The tag is made here, on the version commit, so every tag has a release.
+          gh release create "$TAG" upload/* --target "$SHA" --title "VoiceTrans VI $TAG" --notes "$NOTES"
 
           # Keep only the 2 most recent releases and remove older ones + tags
           OLD_TAGS=$(gh release list --limit 100 --json tagName --jq '.[2:][].tagName')
