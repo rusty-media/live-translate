@@ -90,6 +90,8 @@ Two agents may work on this repo **at the same time**, for example Claude Code a
 
 ## Build and install
 
+CI: `.github/workflows/test.yml` runs the tests on every pull request into `main` and on `main` (only `main` saves the Rust caches). Releases are manual: Actions → Release → Run workflow (or `gh workflow run release.yml -f bump=patch|minor|major|none`) raises `VERSION` with `scripts/bump-version.sh`, commits it to `main`, builds every platform without tests and publishes `vX.Y.Z`. Starting a release is outward-facing: only when the user asks.
+
 ```bash
 ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk

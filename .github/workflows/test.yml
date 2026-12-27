@@ -1,0 +1,137 @@
+name: Test
+
+# Every pull request into main, and main itself after a merge. Only runs on main save the caches (a cache saved on
+# a PR branch is never read by another branch); PRs read the caches of main. Releases are built by release.yml,
+# started by hand, and run no tests.
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-android:
+    name: Android (Rust core, Kotlin unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21 (Zulu)
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      # The models are not in the repo or the APK: the app downloads them on first run. Fetching them here checks
+      # that every file in models.json is published with the right SHA-256, and gives the unit tests the NMT files.
+      - name: Fetch models
+        run: scripts/fetch-models.sh
+
+      # JVM unit tests need no NDK: only the APK's native-lib merge builds the Rust library for Android.
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run Rust core and FFI tests
+        working-directory: rust
+        run: cargo test --locked -p voicetrans-core -p voicetrans-ffi --features voicetrans-ffi/test-hooks
+
+      - name: Check the generated Kotlin bindings are current
+        run: |
+          scripts/gen-uniffi.sh
+          git diff --exit-code app/src/main/java/io/github/thanhngochoang/voicetrans/core/ffi
+          test -z "$(git status --porcelain -- app/src/main/java/io/github/thanhngochoang/voicetrans/core/ffi)"
+
+      - name: Run Kotlin unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+  test-windows:
+    name: Windows (Rust)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run unit tests
+        working-directory: rust
+        run: cargo test --locked -p voicetrans-desktop -p voicetrans-ffi --features voicetrans-ffi/test-hooks
+
+  test-linux:
+    name: Linux (Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libasound2-dev libx11-dev libxrandr-dev libxdo-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run unit tests
+        working-directory: rust
+        run: cargo test --locked -p voicetrans-desktop -p voicetrans-ffi --features voicetrans-ffi/test-hooks
+
+  test-macos:
+    name: macOS (Rust, Swift core)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Test Swift VoiceTransCore
+        working-directory: macos/Packages/VoiceTransCore
+        run: swift test
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run unit tests
+        working-directory: rust
+        run: cargo test --locked -p voicetrans-desktop -p voicetrans-ffi --features voicetrans-ffi/test-hooks

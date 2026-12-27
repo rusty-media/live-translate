@@ -7,10 +7,12 @@ plugins {
     alias(libs.plugins.hilt)
 }
 
-// Version: VERSION (repo root) holds the base version, CI passes -PbuildNumber=<run number>. A CI build is
-// "<base>-<run>" with versionCode <run>, the same as its release tag v<base>-<run>; a local build is "<base>-dev".
+// Version: VERSION (repo root) holds X.Y.Z, raised by scripts/bump-version.sh. The release workflow builds with
+// -Prelease: versionName X.Y.Z (its tag is vX.Y.Z) and versionCode X*10000 + Y*100 + Z, which grows with every
+// bump and stays above the run numbers (up to 18) that earlier CI releases used. A local build is "X.Y.Z-dev".
 val baseVersion = rootProject.file("VERSION").readText().trim()
-val buildNumber = providers.gradleProperty("buildNumber").orNull?.toIntOrNull()
+val isRelease = providers.gradleProperty("release").isPresent
+val releaseCode = baseVersion.split('.').map { it.toInt() }.let { (x, y, z) -> x * 10000 + y * 100 + z }
 
 android {
     namespace = "io.github.thanhngochoang.voicetrans"
@@ -23,8 +25,8 @@ android {
         providers.gradleProperty("appIdSuffix").orNull?.let { applicationIdSuffix = it }
         minSdk = 29
         targetSdk = 37
-        versionCode = buildNumber ?: 1
-        versionName = if (buildNumber != null) "$baseVersion-$buildNumber" else "$baseVersion-dev"
+        versionCode = if (isRelease) releaseCode else 1
+        versionName = if (isRelease) baseVersion else "$baseVersion-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }
     }
